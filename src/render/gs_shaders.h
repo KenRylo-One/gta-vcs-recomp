@@ -27,6 +27,10 @@ namespace render
         rhi::ShaderCode drawPSNoDepth[kSampleModes][2];
     };
 
-    // The backend's shaders (empty for the null backend, which never runs them).
-    const GsShaders &gsShaders(rhi::Backend backend);
+    // The backend's shaders (empty for the null backend, which never runs them). compat: the Vulkan compat profile's
+    // (rhi::DeviceCaps::compatShaders; Vulkan 1.1 SPIR-V, no clip distances - docs/ANDROID.md "Compat profile").
+    const GsShaders &gsShaders(rhi::Backend backend, bool compat = false);
+
+    // The shaders for this device (its backend, its profile).
+    inline const GsShaders &gsShaders(const rhi::Device &device) { return gsShaders(device.backend(), device.caps().compatShaders); }
 }

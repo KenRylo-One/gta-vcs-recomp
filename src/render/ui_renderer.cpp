@@ -39,7 +39,7 @@ namespace render
     bool UiRenderer::init(rhi::Device &device)
     {
         m_device = &device;
-        const GsShaders &shaders = gsShaders(device.backend());
+        const GsShaders &shaders = gsShaders(device);
         rhi::PipelineDesc pd;
         pd.vertex = shaders.uiVS;
         pd.pixel = shaders.uiPS;

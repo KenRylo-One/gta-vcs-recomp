@@ -16,6 +16,13 @@
 //   a pass's targets are in their attachment layouts while it lasts.
 // - New render targets and depth textures start cleared to zero (D3D drivers hand them out that way).
 // - Objects freed while the GPU may still use them are destroyed when their frame's fence has passed.
+//
+// The compat profile (docs/ANDROID.md "Compat profile"): GPUs with Vulkan 1.1 and none of the above - older phones
+// (Mali-G76, Adreno 6xx) - or any GPU with PS2X_VK_COMPAT=1 (a desktop check of these paths). Render passes and a
+// framebuffer cache instead of dynamic rendering, descriptor sets (an update template, a pool per frame) instead of
+// push descriptors, vkCmdPipelineBarrier instead of its version 2, the depth state in the pipelines, no depth clamp;
+// the shaders are the compat set (render::gsShaders: Vulkan 1.1 SPIR-V, the clip planes by discard) and the renderer
+// blends without a second source (caps(); runtime/gs/gs_blend.h).
 #include "rhi/rhi.h"
 
 #include <volk.h>
@@ -43,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -137,6 +145,34 @@ namespace rhi
             return on;
         }
 
+        // PS2X_VK_COMPAT=1: the compat profile on a GPU that has the full path (the desktop check, docs/ANDROID.md
+        // "Compat profile"); 0: never (a GPU without the full path is then not usable)
+        int compatSwitch()
+        {
+            static const int v = [] {
+                const char *e = std::getenv("PS2X_VK_COMPAT");
+                return e && *e ? (*e == '0' ? 0 : 1) : -1;
+            }();
+            return v;
+        }
+
+        // synchronization2's stage / access masks as vkCmdPipelineBarrier's (the compat profile): the version-2 bits the
+        // backend uses have the same values below bit 32; SHADER_SAMPLED_READ is SHADER_READ there, NONE is
+        // TOP_OF_PIPE as a source and BOTTOM_OF_PIPE as a destination
+        VkPipelineStageFlags stage1(VkPipelineStageFlags2 s, bool src)
+        {
+            const auto v = static_cast<VkPipelineStageFlags>(s & 0xFFFFFFFFull);
+            return v ? v : (src ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        }
+
+        VkAccessFlags access1(VkAccessFlags2 a)
+        {
+            VkAccessFlags v = static_cast<VkAccessFlags>(a & 0xFFFFFFFFull);
+            if (a & VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)
+                v |= VK_ACCESS_SHADER_READ_BIT;
+            return v;
+        }
+
         const char *vkResultName(VkResult r)
         {
             switch (r)
@@ -155,7 +191,13 @@ namespace rhi
             case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
             case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
             case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
-            default: return "VkResult";
+            default:
+            {
+                // the number at least (the first Android run printed only "VkResult")
+                thread_local char text[32];
+                std::snprintf(text, sizeof(text), "VkResult %d", static_cast<int>(r));
+                return text;
+            }
             }
         }
 
@@ -454,15 +496,23 @@ namespace rhi
             VkSemaphore acquired = VK_NULL_HANDLE;
             bool submitted = false;
             Ring ring;
+            // the compat profile's descriptor sets: pools filled in turn, reset when the slot comes round again
+            std::vector<VkDescriptorPool> pools;
+            std::unordered_map<std::string, VkDescriptorSet> sets; // by contents (the bytes of a SetContents)
+            size_t setPool = 0;      // the pool being filled
+            uint32_t setsInPool = 0; // ... and its sets so far (full at kSetsPerPool, whatever the driver says)
         };
 
         VKAPI_ATTR VkBool32 VKAPI_CALL debugMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
                                                     const VkDebugUtilsMessengerCallbackDataEXT *data, void *)
         {
-            static uint32_t count = 0;
-            if (++count <= 500u)
-                std::fprintf(stderr, "[rhi] vulkan %s: %s\n",
+            // the message id first, as `[ id ]`: newer layers keep the VUID there only, not in the text
+            // (tools/android.py validation_report groups by it)
+            static std::atomic<uint32_t> count{0};
+            if (count.fetch_add(1, std::memory_order_relaxed) < 500u)
+                std::fprintf(stderr, "[rhi] vulkan %s: [ %s ] %s\n",
                              (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "error" : "warning",
+                             data && data->pMessageIdName ? data->pMessageIdName : "-",
                              data && data->pMessage ? data->pMessage : "");
             return VK_FALSE;
         }
@@ -482,7 +532,8 @@ namespace rhi
             for (uint32_t i = 0; i < devices.size(); ++i)
             {
                 vkGetPhysicalDeviceProperties(devices[i], &props[i]);
-                if (props[i].deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && props[i].apiVersion >= VK_API_VERSION_1_3)
+                // Vulkan 1.1: the compat profile's floor (docs/ANDROID.md "Compat profile"); 1.3 for the full path
+                if (props[i].deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU && props[i].apiVersion >= VK_API_VERSION_1_1)
                     order.push_back({kind(props[i].deviceType), i});
             }
             std::stable_sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -515,12 +566,18 @@ namespace rhi
                     error = "no Vulkan loader (libvulkan.so.1 / vulkan-1.dll): install the GPU's Vulkan driver";
                     return false;
                 }
-                if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
+                if (volkGetInstanceVersion() < VK_API_VERSION_1_1)
                 {
-                    error = "the Vulkan loader is older than 1.3";
+                    error = "the Vulkan loader is older than 1.1";
                     return false;
                 }
+                // the instance's version: 1.3 where the loader has it; 1.1 for a loader older than that (the compat
+                // profile's phones) and with PS2X_VK_COMPAT=1 - then Vulkan 1.2 / 1.3 is not there at all, so the
+                // validation layer would catch any use of it in the compat paths
+                m_apiVersion = (compatSwitch() == 1 || volkGetInstanceVersion() < VK_API_VERSION_1_3) ? VK_API_VERSION_1_1
+                                                                                                      : VK_API_VERSION_1_3;
                 m_offscreen = desc.offscreen || !desc.vulkan.createSurface;
+                m_createSurface = desc.vulkan.createSurface; // again after a lost surface (Android's background)
                 m_core->owner.store(std::this_thread::get_id(), std::memory_order_relaxed); // beginFrame keeps it current
                 if (!createInstance(desc, error) || !pickDevice(desc, error) || !createDevice(error))
                     return false;
@@ -591,6 +648,16 @@ namespace rhi
                     vkDestroySurfaceKHR(m_core->instance, m_surface, nullptr);
                 for (auto &[code, module] : m_modules)
                     vkDestroyShaderModule(d, module, nullptr);
+                for (auto &[key, fb] : m_framebuffers)
+                    vkDestroyFramebuffer(d, fb, nullptr);
+                for (auto &[key, pass] : m_renderPasses)
+                    if (pass)
+                        vkDestroyRenderPass(d, pass, nullptr);
+                for (FrameSlot &f : m_frames)
+                    for (VkDescriptorPool pool : f.pools)
+                        vkDestroyDescriptorPool(d, pool, nullptr);
+                if (m_setTemplate)
+                    vkDestroyDescriptorUpdateTemplate(d, m_setTemplate, nullptr);
                 if (m_pipelineLayout)
                     vkDestroyPipelineLayout(d, m_pipelineLayout, nullptr);
                 if (m_setLayout)
@@ -603,6 +670,24 @@ namespace rhi
             }
 
             Backend backend() const override { return Backend::Vulkan; }
+            // the depth state as dynamic state: core 1.3 (extended dynamic state) - in the pipelines on the compat profile
+            bool dynDepth() const { return !m_compat && dynamicDepth(); }
+            static bool usesSrc1(const VkPipelineColorBlendAttachmentState &a)
+            {
+                auto src1 = [](VkBlendFactor f) {
+                    return f == VK_BLEND_FACTOR_SRC1_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA || f == VK_BLEND_FACTOR_SRC1_COLOR ||
+                           f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                };
+                return a.blendEnable && (src1(a.srcColorBlendFactor) || src1(a.dstColorBlendFactor) || src1(a.srcAlphaBlendFactor) ||
+                                         src1(a.dstAlphaBlendFactor));
+            }
+            DeviceCaps caps() const override
+            {
+                DeviceCaps c;
+                c.dualSourceBlend = c.depthClamp = !m_compat;
+                c.compatShaders = m_compat;
+                return c;
+            }
             const std::string &adapterName() const override { return m_adapterName; }
 
             // ---- resources ----------------------------------------------------------------------------------------
@@ -679,7 +764,7 @@ namespace rhi
                 }
                 t->resting = sampled                             ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                              : (desc.usage & UsageRenderTarget) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                             : (desc.usage & UsageDepth)        ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL
+                             : (desc.usage & UsageDepth)        ? m_depthLayout
                                                                 : VK_IMAGE_LAYOUT_GENERAL;
                 return t;
             }
@@ -1010,7 +1095,7 @@ namespace rhi
                 if (m_passToBackbuffer)
                     swapBarrier(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 if (m_passDepth)
-                    barrier(m_cmd, *m_passDepth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+                    barrier(m_cmd, *m_passDepth, m_depthLayout);
                 // as D3D11's beginPass: textures unbound, viewport and scissor the whole target
                 for (uint32_t i = 0; i < kTextureSlots; ++i)
                 {
@@ -1159,7 +1244,10 @@ namespace rhi
                 if (m_offscreen)
                     makeOffscreenBack();
                 else
+                {
                     m_swapchainDirty = true; // made again at the next frame's first use
+                    std::snprintf(m_dirtyWhy, sizeof(m_dirtyWhy), "resize to %ux%u", width, height);
+                }
             }
 
             void present(PresentMode mode) override
@@ -1193,14 +1281,24 @@ namespace rhi
                     const auto t0 = std::chrono::steady_clock::now();
                     const VkResult r = vkQueuePresentKHR(m_queue, &pi);
                     m_stats.presentMs += msSince(t0);
-                    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+                    if (r == VK_ERROR_OUT_OF_DATE_KHR || (r == VK_SUBOPTIMAL_KHR && !m_transformMismatch))
+                    {
                         m_swapchainDirty = true;
-                    else if (r != VK_SUCCESS)
+                        std::snprintf(m_dirtyWhy, sizeof(m_dirtyWhy), "present: %s", vkResultName(r));
+                    }
+                    else if (r == VK_ERROR_SURFACE_LOST_KHR)
+                    {
+                        m_surfaceLost = true; // made again before the next swapchain (acquireBackbuffer)
+                        m_swapchainDirty = true;
+                    }
+                    else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
                         reportLost(r, "vkQueuePresentKHR");
                     m_imageIndex = kNoImage;
                 }
                 if (mode != m_presentMode)
                 {
+                    std::snprintf(m_dirtyWhy, sizeof(m_dirtyWhy), "present mode %d -> %d", static_cast<int>(m_presentMode),
+                                  static_cast<int>(mode));
                     m_presentMode = mode;
                     m_swapchainDirty = !m_offscreen;
                 }
@@ -1242,6 +1340,15 @@ namespace rhi
             }
 
             void setFrameInputTime(int64_t steadyNs) override { m_pendingInputNs = steadyNs; }
+            void windowSurfaceLost() override
+            {
+                if (!m_offscreen && m_createSurface) // only a device with a window surface of its own
+                    m_windowLost.store(true, std::memory_order_release);
+            }
+            bool windowSurfaceHeld() const override
+            {
+                return m_windowLost.load(std::memory_order_acquire) || m_surface != VK_NULL_HANDLE || m_swapchain != VK_NULL_HANDLE;
+            }
 
             // ---- Dear ImGui: drawn through the RHI by render::UiRenderer (this backend has no renderer of its own) ----
             bool uiInit() override { return false; }
@@ -1292,7 +1399,7 @@ namespace rhi
                 VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
                 app.pApplicationName = "Vice City Stories";
                 app.pEngineName = "vcs-recomp";
-                app.apiVersion = VK_API_VERSION_1_3;
+                app.apiVersion = m_apiVersion;
                 VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
                 ci.pApplicationInfo = &app;
                 ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -1353,7 +1460,8 @@ namespace rhi
                     vkGetPhysicalDeviceProperties(devices[i], &props);
                     uint32_t family = 0;
                     std::string missing;
-                    const bool ok = usable(devices[i], props, family, missing);
+                    bool full = false;
+                    const bool ok = usable(devices[i], props, family, missing, full);
                     if (!ids[i])
                         others += (others.empty() ? "" : ", ") + std::string(props.deviceName) +
                                   (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? " (software)" : "") +
@@ -1369,6 +1477,7 @@ namespace rhi
                                 : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 2
                                 : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? 0
                                                                                              : 1;
+                    score += full ? 10 : 0; // the full path before the compat profile, by kind within each
                     if (desc.gpu && ids[i] == desc.gpu)
                         score = 50;
                     if (wanted && *wanted &&
@@ -1379,6 +1488,7 @@ namespace rhi
                         best = static_cast<int>(i);
                         bestScore = score;
                         m_queueFamily = family;
+                        m_compat = !full || compatSwitch() == 1;
                     }
                 }
                 // The log's line, as D3D11's: the cards as Graphics > Graphics card lists them, with their ids (VCS_GPU) -
@@ -1402,7 +1512,10 @@ namespace rhi
                              using_.c_str());
                 if (best < 0)
                 {
-                    error = "no GPU with Vulkan 1.3, dynamic rendering, push descriptors and dual-source blending" + why;
+                    error = "no GPU with Vulkan 1.1 (" + std::string(compatSwitch() == 0 ? "the full path: 1.3, dynamic rendering, "
+                                                                                          "push descriptors and dual-source blending"
+                                                                                        : "the compat profile") +
+                            ")" + why;
                     return false;
                 }
                 m_core->physical = devices[best];
@@ -1417,20 +1530,36 @@ namespace rhi
                                  bestScore == 100 ? "" : " (no graphics card can be used: is its Vulkan driver installed?)");
                 m_adapterName = props.deviceName;
                 m_maxAnisotropy = props.limits.maxSamplerAnisotropy;
-                VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-                p2.pNext = &driver;
-                vkGetPhysicalDeviceProperties2(m_core->physical, &p2);
-                if (driver.driverName[0])
-                    m_adapterName += std::string(" (") + driver.driverName + " " + driver.driverInfo + ")";
+                // the driver's name: core in 1.2, an extension before (the compat profile's 1.1)
+                if ((m_apiVersion >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2) ||
+                    deviceHas(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME))
+                {
+                    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+                    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                    p2.pNext = &driver;
+                    vkGetPhysicalDeviceProperties2(m_core->physical, &p2);
+                    if (driver.driverName[0])
+                        m_adapterName += std::string(" (") + driver.driverName + " " + driver.driverInfo + ")";
+                }
+                if (m_compat)
+                {
+                    m_adapterName += ", Vulkan compat profile";
+                    std::fprintf(stderr, "[rhi] Vulkan compat profile%s: render passes, descriptor sets, no dual-source blending, "
+                                         "depth clamp or clip distances (docs/ANDROID.md 'Compat profile')\n",
+                                 compatSwitch() == 1 ? " (PS2X_VK_COMPAT=1)" : "");
+                }
                 return true;
             }
 
-            bool usable(VkPhysicalDevice device, const VkPhysicalDeviceProperties &props, uint32_t &family, std::string &missing)
+            // Usable with the full path (`full`: Vulkan 1.3, push descriptors, the features), or with the compat profile
+            // (Vulkan 1.1; docs/ANDROID.md "Compat profile") unless PS2X_VK_COMPAT=0. `missing`: what the full path
+            // lacks, or why neither works.
+            bool usable(VkPhysicalDevice device, const VkPhysicalDeviceProperties &props, uint32_t &family, std::string &missing, bool &full)
             {
-                if (props.apiVersion < VK_API_VERSION_1_3)
+                full = false;
+                if (props.apiVersion < VK_API_VERSION_1_1)
                 {
-                    missing = "Vulkan 1.3";
+                    missing = "Vulkan 1.1";
                     return false;
                 }
                 uint32_t count = 0;
@@ -1440,26 +1569,31 @@ namespace rhi
                 auto has = [&](const char *name) {
                     return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties &e) { return std::strcmp(e.extensionName, name) == 0; });
                 };
-                if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
-                {
-                    missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
-                    return false;
-                }
                 if (!m_offscreen && !has(VK_KHR_SWAPCHAIN_EXTENSION_NAME))
                 {
                     missing = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
                     return false;
                 }
-                VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-                VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-                f2.pNext = &f13;
-                vkGetPhysicalDeviceFeatures2(device, &f2);
-                if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation || !f2.features.dualSrcBlend ||
-                    !f2.features.depthClamp || !f2.features.shaderClipDistance)
+                if (m_apiVersion < VK_API_VERSION_1_3 || props.apiVersion < VK_API_VERSION_1_3)
+                    missing = "Vulkan 1.3";
+                else if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+                    missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+                else
                 {
-                    missing = "a required feature (dynamic rendering, synchronization2, demote, dual-source blend, depth clamp, clip distance)";
-                    return false;
+                    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+                    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    f2.pNext = &f13;
+                    vkGetPhysicalDeviceFeatures2(device, &f2);
+                    if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation || !f2.features.dualSrcBlend ||
+                        !f2.features.depthClamp || !f2.features.shaderClipDistance)
+                        missing = "a feature (dynamic rendering, synchronization2, demote, dual-source blend, depth clamp, clip distance)";
+                    else
+                        full = true;
                 }
+                if (!full && compatSwitch() == 0)
+                    return false; // the compat profile turned off
+                if (full)
+                    missing.clear();
                 vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
                 std::vector<VkQueueFamilyProperties> families(count);
                 vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
@@ -1491,9 +1625,12 @@ namespace rhi
                 qi.queueCount = 1;
                 qi.pQueuePriorities = &priority;
                 VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-                VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-                have.pNext = &have12;
-                vkGetPhysicalDeviceFeatures2(m_core->physical, &have);
+                if (!m_compat)
+                {
+                    VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                    have.pNext = &have12;
+                    vkGetPhysicalDeviceFeatures2(m_core->physical, &have);
+                }
                 VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
                 f12.hostQueryReset = have12.hostQueryReset; // GPU timing (PS2X_GPU_TIMING)
                 VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -1502,16 +1639,19 @@ namespace rhi
                 f13.synchronization2 = VK_TRUE;
                 f13.shaderDemoteToHelperInvocation = VK_TRUE;
                 VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-                f2.pNext = &f13;
-                f2.features.dualSrcBlend = VK_TRUE;
-                f2.features.depthClamp = VK_TRUE;
-                f2.features.shaderClipDistance = VK_TRUE;
+                // the compat profile: Vulkan 1.1's own features only (no 1.2 / 1.3 structures, none of the three)
+                f2.pNext = m_compat ? nullptr : &f13;
+                f2.features.dualSrcBlend = m_compat ? VK_FALSE : VK_TRUE;
+                f2.features.depthClamp = m_compat ? VK_FALSE : VK_TRUE;
+                f2.features.shaderClipDistance = m_compat ? VK_FALSE : VK_TRUE;
                 f2.features.samplerAnisotropy = supported.samplerAnisotropy;
-                std::vector<const char *> extensions{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+                std::vector<const char *> extensions;
+                if (!m_compat)
+                    extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
                 if (!m_offscreen)
                     extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
                 // GPU time on the CPU's clock (the input delay, PS2X_RHI_STATS): CLOCK_MONOTONIC is steady_clock on Linux
-                if (statsOn() && deviceHas(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+                if (!m_compat && statsOn() && deviceHas(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
                 {
                     uint32_t n = 0;
                     vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(m_core->physical, &n, nullptr);
@@ -1539,7 +1679,9 @@ namespace rhi
                 }
                 volkLoadDevice(m_core->device);
                 vkGetDeviceQueue(m_core->device, m_queueFamily, 0, &m_queue);
-                timerInit(f12.hostQueryReset == VK_TRUE);
+                timerInit(!m_compat && f12.hostQueryReset == VK_TRUE); // compat: no host query reset (1.2) - reset in the commands
+                if (m_compat)
+                    m_depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL; // DEPTH_ATTACHMENT_OPTIMAL is 1.2
 
                 VmaVulkanFunctions fns{};
                 fns.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
@@ -1552,7 +1694,7 @@ namespace rhi
                     fns.vkFreeMemory = loggedFreeMemory;
                 }
                 VmaAllocatorCreateInfo ai{};
-                ai.vulkanApiVersion = VK_API_VERSION_1_3;
+                ai.vulkanApiVersion = m_compat ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
                 ai.physicalDevice = m_core->physical;
                 ai.device = m_core->device;
                 ai.instance = m_core->instance;
@@ -1572,14 +1714,14 @@ namespace rhi
             {
                 std::vector<VkDescriptorSetLayoutBinding> bindings;
                 for (uint32_t i = 0; i < kUniformSlots; ++i)
-                    bindings.push_back({i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    bindings.push_back({i, uniformType(), 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                         nullptr});
                 for (uint32_t i = 0; i < kTextureSlots; ++i)
                     bindings.push_back({kTextureBinding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
                 for (uint32_t i = 0; i < kTextureSlots; ++i)
                     bindings.push_back({kSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
                 VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-                li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                li.flags = m_compat ? 0u : VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
                 li.bindingCount = static_cast<uint32_t>(bindings.size());
                 li.pBindings = bindings.data();
                 VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -1591,7 +1733,286 @@ namespace rhi
                     error = "pipeline layout";
                     return false;
                 }
+                if (m_compat)
+                {
+                    // the compat profile's sets: every binding from one SetContents (vkUpdateDescriptorSetWithTemplate,
+                    // core in 1.1) - one call a set instead of 20 writes
+                    std::vector<VkDescriptorUpdateTemplateEntry> entries;
+                    for (uint32_t i = 0; i < kUniformSlots; ++i)
+                        entries.push_back({i, 0, 1, uniformType(), offsetof(SetContents, ubo) + i * sizeof(VkDescriptorBufferInfo), 0});
+                    for (uint32_t i = 0; i < kTextureSlots; ++i)
+                        entries.push_back({kTextureBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                           offsetof(SetContents, images) + i * sizeof(VkDescriptorImageInfo), 0});
+                    for (uint32_t i = 0; i < kTextureSlots; ++i)
+                        entries.push_back({kSamplerBinding + i, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER,
+                                           offsetof(SetContents, samplers) + i * sizeof(VkDescriptorImageInfo), 0});
+                    VkDescriptorUpdateTemplateCreateInfo ti{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+                    ti.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
+                    ti.pDescriptorUpdateEntries = entries.data();
+                    ti.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+                    ti.descriptorSetLayout = m_setLayout;
+                    if (vkCreateDescriptorUpdateTemplate(m_core->device, &ti, nullptr, &m_setTemplate) != VK_SUCCESS)
+                    {
+                        error = "descriptor update template";
+                        return false;
+                    }
+                }
                 return true;
+            }
+
+            // ---- the compat profile: descriptor sets, render passes, framebuffers -----------------------------------
+            // One draw's bindings (createLayout's template reads them in this order)
+            struct SetContents
+            {
+                VkDescriptorBufferInfo ubo[kUniformSlots];
+                VkDescriptorImageInfo images[kTextureSlots];
+                VkDescriptorImageInfo samplers[kTextureSlots];
+            };
+
+            static constexpr uint32_t kSetsPerPool = 1024;
+
+            // The compat profile's constants: dynamic uniform buffers. Each update of a constant buffer takes a new
+            // slice of the frame's ring, so with plain ones every draw would need a set of its own (thousands a frame);
+            // with dynamic ones a set holds the ring's buffer and the draw's offsets go with the bind, so a frame's sets
+            // are few and reused (FrameSlot::sets).
+            VkDescriptorType uniformType() const
+            {
+                return m_compat ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            }
+
+            // A set from this frame's pools (a new pool when they are full)
+            VkDescriptorSet allocateSet()
+            {
+                FrameSlot &f = frame();
+                for (;;)
+                {
+                    if (f.setsInPool == kSetsPerPool) // full by count: no reliance on the error code a driver gives
+                    {
+                        ++f.setPool;
+                        f.setsInPool = 0;
+                    }
+                    if (f.setPool == f.pools.size())
+                    {
+                        const VkDescriptorPoolSize sizes[] = {{uniformType(), kSetsPerPool * kUniformSlots},
+                                                              {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSetsPerPool * kTextureSlots},
+                                                              {VK_DESCRIPTOR_TYPE_SAMPLER, kSetsPerPool * kTextureSlots}};
+                        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                        pi.maxSets = kSetsPerPool;
+                        pi.poolSizeCount = 3;
+                        pi.pPoolSizes = sizes;
+                        VkDescriptorPool pool = VK_NULL_HANDLE;
+                        if (vkCreateDescriptorPool(m_core->device, &pi, nullptr, &pool) != VK_SUCCESS)
+                        {
+                            std::fprintf(stderr, "[rhi] descriptor pool failed\n");
+                            return VK_NULL_HANDLE;
+                        }
+                        f.pools.push_back(pool);
+                    }
+                    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    ai.descriptorPool = f.pools[f.setPool];
+                    ai.descriptorSetCount = 1;
+                    ai.pSetLayouts = &m_setLayout;
+                    VkDescriptorSet set = VK_NULL_HANDLE;
+                    const VkResult r = vkAllocateDescriptorSets(m_core->device, &ai, &set);
+                    if (r == VK_SUCCESS)
+                    {
+                        ++f.setsInPool;
+                        return set;
+                    }
+                    if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL)
+                    {
+                        std::fprintf(stderr, "[rhi] vkAllocateDescriptorSets failed (%s)\n", vkResultName(r));
+                        return VK_NULL_HANDLE;
+                    }
+                    ++f.setPool; // this one is full: the next
+                    f.setsInPool = 0;
+                }
+            }
+
+            // A render pass for these targets. load: the colour / depth load operations (CLEAR or LOAD). Images stay in
+            // their attachment layouts across it (the barriers outside it move them, as for dynamic rendering); the
+            // dependencies order the attachment work of one pass after the last's.
+            VkRenderPass renderPass(VkFormat color, VkFormat depth, VkSampleCountFlagBits samples, VkAttachmentLoadOp colorLoad,
+                                    VkAttachmentLoadOp depthLoad)
+            {
+                const std::array<uint32_t, 5> key{static_cast<uint32_t>(color), static_cast<uint32_t>(depth), static_cast<uint32_t>(samples),
+                                                  static_cast<uint32_t>(colorLoad), static_cast<uint32_t>(depthLoad)};
+                auto it = m_renderPasses.find(key);
+                if (it != m_renderPasses.end())
+                    return it->second;
+                VkAttachmentDescription att[2]{};
+                VkAttachmentReference colorRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, depthRef{0, m_depthLayout};
+                uint32_t n = 0;
+                VkSubpassDescription sub{};
+                sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+                if (color != VK_FORMAT_UNDEFINED)
+                {
+                    VkAttachmentDescription &a = att[n];
+                    a.format = color;
+                    a.samples = samples;
+                    a.loadOp = colorLoad;
+                    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    colorRef.attachment = n++;
+                    sub.colorAttachmentCount = 1;
+                    sub.pColorAttachments = &colorRef;
+                }
+                if (depth != VK_FORMAT_UNDEFINED)
+                {
+                    VkAttachmentDescription &a = att[n];
+                    a.format = depth;
+                    a.samples = samples;
+                    a.loadOp = depthLoad;
+                    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                    a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                    a.initialLayout = a.finalLayout = m_depthLayout;
+                    depthRef.attachment = n++;
+                    sub.pDepthStencilAttachment = &depthRef;
+                }
+                const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+                const VkAccessFlags writes = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                const VkAccessFlags all = writes | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                const VkSubpassDependency deps[2] = {{VK_SUBPASS_EXTERNAL, 0, stages, stages, writes, all, 0},
+                                                     {0, VK_SUBPASS_EXTERNAL, stages, stages, writes, all, 0}};
+                VkRenderPassCreateInfo ci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+                ci.attachmentCount = n;
+                ci.pAttachments = att;
+                ci.subpassCount = 1;
+                ci.pSubpasses = &sub;
+                ci.dependencyCount = 2;
+                ci.pDependencies = deps;
+                VkRenderPass pass = VK_NULL_HANDLE;
+                if (vkCreateRenderPass(m_core->device, &ci, nullptr, &pass) != VK_SUCCESS)
+                    std::fprintf(stderr, "[rhi] vkCreateRenderPass failed (colour %d, depth %d)\n", static_cast<int>(color), static_cast<int>(depth));
+                m_renderPasses[key] = pass;
+                return pass;
+            }
+
+            // The framebuffer of these views (made with the LOAD / LOAD pass: every pass of the same formats is
+            // compatible with it). Dropped with its texture (unbind) or the swapchain's views (destroySwapchain).
+            VkFramebuffer framebuffer(VkRenderPass compatible, VkImageView color, VkImageView depth, uint32_t width, uint32_t height,
+                                      const void *colorOwner, const void *depthOwner)
+            {
+                const std::array<uint64_t, 5> key{reinterpret_cast<uint64_t>(compatible), reinterpret_cast<uint64_t>(color),
+                                                  reinterpret_cast<uint64_t>(depth), width, height};
+                auto it = m_framebuffers.find(key);
+                if (it != m_framebuffers.end())
+                    return it->second;
+                VkImageView views[2];
+                uint32_t n = 0;
+                if (color)
+                    views[n++] = color;
+                if (depth)
+                    views[n++] = depth;
+                VkFramebufferCreateInfo ci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+                ci.renderPass = compatible;
+                ci.attachmentCount = n;
+                ci.pAttachments = views;
+                ci.width = width;
+                ci.height = height;
+                ci.layers = 1;
+                VkFramebuffer fb = VK_NULL_HANDLE;
+                if (vkCreateFramebuffer(m_core->device, &ci, nullptr, &fb) != VK_SUCCESS)
+                {
+                    static uint32_t failures = 0; // once a few times, not at every draw of the pass
+                    if (++failures <= 3u)
+                        std::fprintf(stderr, "[rhi] vkCreateFramebuffer %ux%u failed\n", width, height);
+                    return VK_NULL_HANDLE;
+                }
+                m_framebuffers[key] = fb;
+                if (colorOwner)
+                    m_framebuffersOf[colorOwner].push_back(key);
+                if (depthOwner)
+                    m_framebuffersOf[depthOwner].push_back(key);
+                return fb;
+            }
+
+            // The framebuffers of a texture being destroyed (deferred: the GPU may still use them), or of the swapchain's
+            // views (`now`: the GPU is idle there, and new views can reuse the old handles)
+            void dropFramebuffers(const void *owner, bool now = false)
+            {
+                auto it = m_framebuffersOf.find(owner);
+                if (it == m_framebuffersOf.end())
+                    return;
+                const std::vector<std::array<uint64_t, 5>> keys = std::move(it->second);
+                m_framebuffersOf.erase(it);
+                for (const auto &key : keys)
+                {
+                    auto fb = m_framebuffers.find(key);
+                    if (fb == m_framebuffers.end())
+                        continue; // gone with its other attachment
+                    // the other attachment's list forgets it too (else a long-lived depth texture's list grows with every
+                    // colour target that comes and goes)
+                    for (auto &[owner, list] : m_framebuffersOf)
+                        list.erase(std::remove(list.begin(), list.end(), key), list.end());
+                    Core *c = m_core.get();
+                    const VkFramebuffer f = fb->second;
+                    if (now)
+                        vkDestroyFramebuffer(c->device, f, nullptr);
+                    else
+                        m_core->defer([c, f] { vkDestroyFramebuffer(c->device, f, nullptr); });
+                    m_framebuffers.erase(fb);
+                }
+            }
+
+            // Starts the pass's rendering as a render pass (startRendering's compat form)
+            void beginRenderPass(bool first)
+            {
+                VkImageView colorView = VK_NULL_HANDLE, depthView = VK_NULL_HANDLE;
+                VkFormat colorFormat = VK_FORMAT_UNDEFINED, depthFormat = VK_FORMAT_UNDEFINED;
+                uint32_t w = m_passWidth, h = m_passHeight;
+                const void *colorOwner = nullptr;
+                if (m_passToBackbuffer)
+                {
+                    colorView = m_swapViews[m_imageIndex];
+                    colorFormat = m_swapFormat;
+                    w = std::min(w, m_swapExtent.width);
+                    h = std::min(h, m_swapExtent.height);
+                    colorOwner = &m_swapViews; // dropped with the swapchain
+                }
+                else if (m_passColor)
+                {
+                    colorView = m_passColor->attachmentView;
+                    colorFormat = m_passColor->format;
+                    w = std::min(w, m_passColor->desc().width);
+                    h = std::min(h, m_passColor->desc().height);
+                    colorOwner = m_passColor;
+                }
+                if (m_passDepth)
+                {
+                    depthView = m_passDepth->attachmentView;
+                    depthFormat = m_passDepth->format;
+                    w = std::min(w, m_passDepth->desc().width);
+                    h = std::min(h, m_passDepth->desc().height);
+                }
+                const VkSampleCountFlagBits samples = m_passColor ? m_passColor->samples : m_passDepth ? m_passDepth->samples : VK_SAMPLE_COUNT_1_BIT;
+                const VkAttachmentLoadOp colorLoad = first && m_pass.clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                const VkAttachmentLoadOp depthLoad = first && m_pass.clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                const VkRenderPass compatible = renderPass(colorFormat, depthFormat, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD);
+                const VkRenderPass pass = renderPass(colorFormat, depthFormat, samples, colorLoad, depthLoad);
+                if (!compatible || !pass)
+                    return; // logged by renderPass; the pass draws nothing
+                const VkFramebuffer fb = framebuffer(compatible, colorView, depthView, std::max(w, 1u), std::max(h, 1u), colorOwner, m_passDepth);
+                if (!fb)
+                    return;
+                VkClearValue clears[2]{};
+                uint32_t n = 0;
+                if (colorView)
+                    std::memcpy(clears[n++].color.float32, m_pass.clearRgba, sizeof(m_pass.clearRgba));
+                if (depthView)
+                    clears[n++].depthStencil = {m_pass.clearDepthValue, 0};
+                VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                bi.renderPass = pass;
+                bi.framebuffer = fb;
+                bi.renderArea = {{0, 0}, {std::max(w, 1u), std::max(h, 1u)}};
+                bi.clearValueCount = n;
+                bi.pClearValues = clears;
+                vkCmdBeginRenderPass(m_cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+                m_rendering = true;
             }
 
             bool createFrames(std::string &error)
@@ -1662,12 +2083,29 @@ namespace rhi
 
             bool createSwapchain(std::string &error)
             {
+                // a driver may report the lost surface here first (present said OUT_OF_DATE): then a new surface
+                // before the next try, not retries on the dead one
+                // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR the same way: a Mali driver gave it for a swapchain made on
+                // the surface from before the background (docs/ANDROID.md "Speed and memory") - a new surface, the old
+                // swapchain gone first, is what it takes
+                auto lost = [&](VkResult r, const char *what) {
+                    if (r != VK_ERROR_SURFACE_LOST_KHR && r != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)
+                        return false;
+                    m_surfaceLost = m_swapchainDirty = true;
+                    error = std::string(what) + ": the window surface is gone (made again)";
+                    return true;
+                };
                 VkSurfaceCapabilitiesKHR caps{};
-                vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_core->physical, m_surface, &caps);
+                if (lost(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_core->physical, m_surface, &caps),
+                         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))
+                    return false;
                 uint32_t count = 0;
-                vkGetPhysicalDeviceSurfaceFormatsKHR(m_core->physical, m_surface, &count, nullptr);
+                if (lost(vkGetPhysicalDeviceSurfaceFormatsKHR(m_core->physical, m_surface, &count, nullptr),
+                         "vkGetPhysicalDeviceSurfaceFormatsKHR"))
+                    return false;
                 std::vector<VkSurfaceFormatKHR> formats(count);
                 vkGetPhysicalDeviceSurfaceFormatsKHR(m_core->physical, m_surface, &count, formats.data());
+                formats.resize(count);
                 if (formats.empty())
                 {
                     error = "the window offers no surface formats";
@@ -1722,6 +2160,11 @@ namespace rhi
                 ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
                 ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                                                                                      : caps.currentTransform;
+                // a phone in landscape (docs/ANDROID.md "Vulkan on a phone"): the screen is turned (currentTransform
+                // ROTATE_90) and our identity pictures make every present VK_SUBOPTIMAL_KHR - expected, the system
+                // turns them; made again for that, it would be rebuilt every frame. Rotating in our last pass
+                // (pre-rotation) saves the system that work: to measure
+                m_transformMismatch = ci.preTransform != caps.currentTransform;
                 ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
                 for (VkCompositeAlphaFlagBitsKHR a : {VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
                                                       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR})
@@ -1736,6 +2179,8 @@ namespace rhi
                 VkSwapchainKHR made = VK_NULL_HANDLE;
                 const VkResult r = vkCreateSwapchainKHR(m_core->device, &ci, nullptr, &made);
                 destroySwapchain();
+                if (lost(r, "vkCreateSwapchainKHR"))
+                    return false;
                 if (r != VK_SUCCESS)
                 {
                     error = std::string("vkCreateSwapchainKHR failed (") + vkResultName(r) + ")";
@@ -1764,8 +2209,13 @@ namespace rhi
                     m_renderDone.push_back(done);
                 }
                 static const char *const names[] = {"immediate", "mailbox", "fifo", "fifo relaxed"};
-                std::fprintf(stderr, "[rhi] Vulkan swapchain %ux%u, %u images, %s\n", extent.width, extent.height, count,
-                             mode <= VK_PRESENT_MODE_FIFO_RELAXED_KHR ? names[mode] : "?");
+                // why it was made again, and the transforms (Android: a pre-transform other than the screen's makes
+                // every present suboptimal)
+                std::fprintf(stderr, "[rhi] Vulkan swapchain %ux%u, %u images, %s (transform 0x%x, the screen's 0x%x; %s)\n",
+                             extent.width, extent.height, count, mode <= VK_PRESENT_MODE_FIFO_RELAXED_KHR ? names[mode] : "?",
+                             static_cast<unsigned>(ci.preTransform), static_cast<unsigned>(caps.currentTransform),
+                             m_dirtyWhy[0] ? m_dirtyWhy : "first");
+                m_dirtyWhy[0] = 0;
                 return true;
             }
 
@@ -1773,6 +2223,7 @@ namespace rhi
             void destroySwapchain()
             {
                 VkDevice d = m_core->device;
+                dropFramebuffers(&m_swapViews, true);
                 for (VkImageView v : m_swapViews)
                     vkDestroyImageView(d, v, nullptr);
                 for (VkSemaphore s : m_renderDone)
@@ -1792,19 +2243,54 @@ namespace rhi
                     return true;
                 if (m_imageIndex != kNoImage)
                     return true;
+                if (m_windowLost.exchange(false, std::memory_order_acq_rel) && m_createSurface)
+                {
+                    m_surfaceLost = m_swapchainDirty = true; // the old swapchain and surface go before new ones are made
+                    std::fprintf(stderr, "[rhi] Vulkan: the window's surface went (the background): the swapchain and surface "
+                                         "dropped, new ones once the window is there\n");
+                }
                 for (int attempt = 0; attempt < 2; ++attempt)
                 {
                     if (m_swapchainDirty || !m_swapchain)
                     {
-                        // a new swapchain on an idle GPU; the commands so far go first
-                        submit(false, VK_NULL_HANDLE);
-                        vkDeviceWaitIdle(m_core->device);
-                        beginCommands();
+                        // a new swapchain on an idle GPU; the commands so far go first - once: a retry for a surface
+                        // that is not there yet has nothing left to tear down
+                        if (!(m_surfaceLost && !m_surface && !m_swapchain))
+                        {
+                            submit(false, VK_NULL_HANDLE);
+                            vkDeviceWaitIdle(m_core->device);
+                            beginCommands();
+                        }
                         std::string error;
                         m_swapchainDirty = false;
+                        if (m_surfaceLost)
+                        {
+                            // Android destroys the window's surface in the background (docs/ANDROID.md
+                            // "Vulkan on a phone"): a new one from the window once it has one again - until then no
+                            // frames, as minimised
+                            destroySwapchain();
+                            if (m_surface)
+                                vkDestroySurfaceKHR(m_core->instance, m_surface, nullptr);
+                            m_surface = VK_NULL_HANDLE;
+                            uint64_t surface = 0;
+                            if (!m_createSurface || !m_createSurface(m_core->instance, &surface) || !surface)
+                            {
+                                if (m_surfaceRetries++ == 0) // once per loss, not every frame
+                                    std::fprintf(stderr, "[rhi] Vulkan: no window surface yet, trying again each frame\n");
+                                m_swapchainDirty = true;
+                                return false;
+                            }
+                            m_surface = reinterpret_cast<VkSurfaceKHR>(surface);
+                            m_surfaceLost = false;
+                            std::snprintf(m_dirtyWhy, sizeof(m_dirtyWhy), "a new surface after the lost one");
+                            std::fprintf(stderr, "[rhi] Vulkan: a new window surface (%u tries without one)\n", m_surfaceRetries);
+                            m_surfaceRetries = 0;
+                        }
                         if (!createSwapchain(error))
                         {
                             std::fprintf(stderr, "[rhi] %s\n", error.c_str());
+                            if (m_surfaceLost && attempt == 0)
+                                continue; // the surface went while the swapchain was made: a new one at once
                             return false;
                         }
                         if (!m_swapchain)
@@ -1817,11 +2303,21 @@ namespace rhi
                     if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
                     {
                         m_waitAcquire = true;
-                        if (r == VK_SUBOPTIMAL_KHR)
+                        if (r == VK_SUBOPTIMAL_KHR && !m_transformMismatch)
+                        {
                             m_swapchainDirty = true;
+                            std::snprintf(m_dirtyWhy, sizeof(m_dirtyWhy), "acquire: VK_SUBOPTIMAL_KHR");
+                        }
                         return true;
                     }
                     m_imageIndex = kNoImage;
+                    if (r == VK_ERROR_SURFACE_LOST_KHR)
+                    {
+                        std::fprintf(stderr, "[rhi] vkAcquireNextImageKHR: the window surface is gone (made again)\n");
+                        m_surfaceLost = true;
+                        m_swapchainDirty = true;
+                        return false;
+                    }
                     if (r != VK_ERROR_OUT_OF_DATE_KHR)
                     {
                         reportLost(r, "vkAcquireNextImageKHR");
@@ -1866,6 +2362,7 @@ namespace rhi
                 // a new command buffer has no state: everything is set again at the next draw
                 m_boundPipeline = VK_NULL_HANDLE;
                 m_pushed.valid = false;
+                m_compatBound.valid = false;
                 m_emitted = {};
                 m_pipelineDirty = m_descriptorsDirty = m_buffersDirty = true;
                 m_viewportDirty = m_scissorDirty = m_blendDirty = true;
@@ -1897,11 +2394,18 @@ namespace rhi
                 m_core->collect(m_core->frame);
                 vkResetCommandPool(m_core->device, f.pool, 0);
                 f.used = 0;
+                for (VkDescriptorPool pool : f.pools) // the compat profile's sets of this slot's last frame
+                    vkResetDescriptorPool(m_core->device, pool, 0);
+                f.setPool = 0;
+                f.setsInPool = 0;
+                f.sets.clear();
                 for (Ring::Chunk &c : f.ring.chunks)
                     c.used = 0;
                 f.ring.current = 0;
                 ++m_frameSerial;
                 beginCommands();
+                if (m_timer.on && m_compat && m_timer.slots[m_core->frame].pool) // before this frame's first timestamp
+                    vkCmdResetQueryPool(m_cmd, m_timer.slots[m_core->frame].pool, 0, kQueries);
                 if (m_timer.markers)
                     m_timer.frameBegin = timestamp();
             }
@@ -1913,7 +2417,7 @@ namespace rhi
                     return;
                 if (m_rendering)
                 {
-                    vkCmdEndRendering(m_cmd);
+                    endRendering();
                     m_rendering = false;
                 }
                 for (; m_markerDepth > 0; --m_markerDepth) // debug labels end with their command buffer; GPU timer spans go on
@@ -1975,6 +2479,8 @@ namespace rhi
             // An object about to be destroyed: no binding may keep pointing at it
             void unbind(const void *object)
             {
+                if (m_compat)
+                    dropFramebuffers(object);
                 if (object == m_vertexBuffer)
                     m_vertexBuffer = nullptr;
                 if (object == m_indexBuffer)
@@ -2016,7 +2522,7 @@ namespace rhi
                 if (m_inPass && &t == m_passColor)
                     return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 if (m_inPass && &t == m_passDepth)
-                    return VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+                    return m_depthLayout;
                 return t.resting;
             }
 
@@ -2026,16 +2532,39 @@ namespace rhi
             {
                 if (!m_rendering)
                     return;
-                vkCmdEndRendering(m_cmd);
+                endRendering();
                 m_rendering = false;
                 if (suspend)
                     ++m_stats.suspends;
+            }
+
+            void endRendering()
+            {
+                if (m_compat)
+                    vkCmdEndRenderPass(m_cmd);
+                else
+                    vkCmdEndRendering(m_cmd);
             }
 
             void startRendering()
             {
                 if (m_rendering || !m_inPass)
                     return;
+                if (m_compat)
+                {
+                    // targets an operation inside the pass moved: back into their attachment layouts
+                    if (m_passColor)
+                        barrier(m_cmd, *m_passColor, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    if (m_passDepth)
+                        barrier(m_cmd, *m_passDepth, m_depthLayout);
+                    beginRenderPass(!m_passStarted);
+                    if (m_rendering)
+                    {
+                        m_passStarted = true;
+                        ++m_stats.passes;
+                    }
+                    return;
+                }
                 VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
                 VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
                 VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -2191,6 +2720,8 @@ namespace rhi
                     m_buffersDirty = true;
 
                 startRendering();
+                if (!m_rendering)
+                    return false; // the compat profile's render pass or framebuffer could not be made (logged)
                 const VkFormat colorFormat = m_passToBackbuffer ? m_swapFormat : m_passColor ? m_passColor->format : VK_FORMAT_UNDEFINED;
                 const VkFormat depthFormat = m_passDepth ? m_passDepth->format : VK_FORMAT_UNDEFINED;
                 const VkSampleCountFlagBits samples = m_passColor ? m_passColor->samples : m_passDepth ? m_passDepth->samples : VK_SAMPLE_COUNT_1_BIT;
@@ -2222,7 +2753,7 @@ namespace rhi
                         m_stats.bindNs += spikeClock() - t0;
                 }
                 m_pipelineDirty = false;
-                if (dynamicDepth()) // the pipeline's depth state, set only when it differs from what the command buffer has
+                if (dynDepth()) // the pipeline's depth state, set only when it differs from what the command buffer has
                 {
                     const DepthState &ds = m_pipeline->desc.depth;
                     const VkBool32 test = (ds.test || ds.write) ? VK_TRUE : VK_FALSE, write = ds.write ? VK_TRUE : VK_FALSE;
@@ -2273,6 +2804,65 @@ namespace rhi
                         m_emitted.blendValid = true;
                     }
                     m_blendDirty = false;
+                }
+                if (m_descriptorsDirty && m_compat)
+                {
+                    // the compat profile: this frame's set with these buffers, textures and samplers (made once, then
+                    // reused), bound with the draw's constant offsets (dynamic uniform buffers; no push descriptors)
+                    SetContents sc;
+                    std::memset(&sc, 0, sizeof(sc)); // its bytes, padding too, are the cache's key
+                    uint32_t offsets[kUniformSlots];
+                    for (uint32_t i = 0; i < kUniformSlots; ++i)
+                    {
+                        VkBuf *b = m_uniforms[i] ? m_uniforms[i] : m_zeroBuffer.get();
+                        sc.ubo[i].buffer = uniformBuffers[i];
+                        sc.ubo[i].offset = 0;
+                        sc.ubo[i].range = std::max<VkDeviceSize>((b->desc().size + 15u) & ~VkDeviceSize(15), 16);
+                        offsets[i] = static_cast<uint32_t>(uniformOffsets[i]);
+                    }
+                    for (uint32_t i = 0; i < kTextureSlots; ++i)
+                    {
+                        sc.images[i].imageView = sampled[i]->sampledView;
+                        sc.images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        sc.samplers[i].sampler = (m_samplers[i] ? m_samplers[i] : m_defaultSampler.get())->sampler;
+                    }
+                    const int64_t t0 = spikeClock();
+                    // the same bindings as the last set of this frame (most draws change only their constants' offsets):
+                    // that set, without the key's string and hash
+                    VkDescriptorSet set = VK_NULL_HANDLE;
+                    if (m_lastSet.set && m_lastSet.frame == m_frameSerial && std::memcmp(&m_lastSet.contents, &sc, sizeof(sc)) == 0)
+                        set = m_lastSet.set;
+                    else
+                    {
+                        VkDescriptorSet &cached = frame().sets[std::string(reinterpret_cast<const char *>(&sc), sizeof(sc))];
+                        if (!cached)
+                        {
+                            cached = allocateSet();
+                            if (!cached)
+                            {
+                                frame().sets.erase(std::string(reinterpret_cast<const char *>(&sc), sizeof(sc)));
+                                return false;
+                            }
+                            vkUpdateDescriptorSetWithTemplate(m_core->device, cached, m_setTemplate, &sc);
+                            ++m_stats.pushes; // a set made (the perf line's "pushes")
+                            m_stats.descriptorWrites += kUniformSlots + 2 * kTextureSlots;
+                        }
+                        set = cached;
+                        m_lastSet.set = set;
+                        m_lastSet.frame = m_frameSerial;
+                        std::memcpy(&m_lastSet.contents, &sc, sizeof(sc));
+                    }
+                    if (!m_compatBound.valid || m_compatBound.set != set ||
+                        std::memcmp(m_compatBound.offsets, offsets, sizeof(offsets)) != 0)
+                    {
+                        vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1, &set, kUniformSlots, offsets);
+                        m_compatBound.valid = true;
+                        m_compatBound.set = set;
+                        std::memcpy(m_compatBound.offsets, offsets, sizeof(offsets));
+                    }
+                    if (t0)
+                        m_stats.pushNs += spikeClock() - t0;
+                    m_descriptorsDirty = false;
                 }
                 if (m_descriptorsDirty)
                 {
@@ -2393,7 +2983,7 @@ namespace rhi
                 const PipelineDesc &d = p.desc;
                 // dynamic depth: everything the VkPipeline holds but the depth state, as a key into the shared cache
                 std::string shared;
-                if (dynamicDepth())
+                if (dynDepth())
                 {
                     auto put = [&shared](const void *v, size_t n) { shared.append(static_cast<const char *>(v), n); };
                     put(&p.vs, sizeof(p.vs));
@@ -2445,7 +3035,9 @@ namespace rhi
                 vp.viewportCount = 1;
                 vp.scissorCount = 1;
                 VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-                rs.depthClampEnable = d.depthClip ? VK_FALSE : VK_TRUE; // D3D11 DepthClipEnable=FALSE: clamped, not clipped
+                // D3D11 DepthClipEnable=FALSE: clamped, not clipped (the compat profile has no depth clamp: the renderer asks
+                // for none there, rhi::DeviceCaps)
+                rs.depthClampEnable = (d.depthClip || m_compat) ? VK_FALSE : VK_TRUE;
                 rs.polygonMode = VK_POLYGON_MODE_FILL;
                 rs.cullMode = VK_CULL_MODE_NONE;
                 rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
@@ -2457,7 +3049,11 @@ namespace rhi
                 ds.depthWriteEnable = d.depth.write ? VK_TRUE : VK_FALSE;
                 ds.depthCompareOp = d.depth.test ? compare(d.depth.func) : VK_COMPARE_OP_ALWAYS;
                 VkPipelineColorBlendAttachmentState att{};
-                att.blendEnable = d.blend.enable ? VK_TRUE : VK_FALSE;
+                // no colour channel written: blending changes nothing, so it is off. The Adreno 750's driver lost the
+                // device on a depth-only draw with blending on and an empty write mask (the GS's ZB_ONLY / a mask of 0;
+                // docs/ANDROID.md "Vulkan on a phone") - the same pixels everywhere, one combination fewer for any
+                // driver
+                att.blendEnable = blendActive(d.blend) ? VK_TRUE : VK_FALSE;
                 att.srcColorBlendFactor = blendFactor(d.blend.srcColor);
                 att.dstColorBlendFactor = blendFactor(d.blend.dstColor);
                 att.colorBlendOp = blendOp(d.blend.colorOp);
@@ -2472,7 +3068,7 @@ namespace rhi
                                               VK_DYNAMIC_STATE_BLEND_CONSTANTS,    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
                                               VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP};
                 VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-                dy.dynamicStateCount = dynamicDepth() ? 6u : 3u;
+                dy.dynamicStateCount = dynDepth() ? 6u : 3u;
                 dy.pDynamicStates = dyn;
                 VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
                 ri.colorAttachmentCount = cb.attachmentCount;
@@ -2480,6 +3076,22 @@ namespace rhi
                 ri.depthAttachmentFormat = depth;
                 VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
                 ci.pNext = &ri;
+                if (m_compat)
+                {
+                    // a render pass of these formats (any load operations: compatible)
+                    ci.pNext = nullptr;
+                    ci.renderPass = renderPass(color, depth, samples, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD);
+                    ci.subpass = 0;
+                    if (usesSrc1(att))
+                    {
+                        static bool told = false;
+                        if (!told)
+                            std::fprintf(stderr, "[rhi] pipeline '%s' blends with a second source, which the compat profile lacks "
+                                                 "(the renderer must not ask for it): drawn unblended\n", p.name.c_str());
+                        told = true;
+                        att.blendEnable = VK_FALSE;
+                    }
+                }
                 ci.stageCount = 2;
                 ci.pStages = stages;
                 ci.pVertexInputState = &vi;
@@ -2496,7 +3108,17 @@ namespace rhi
                 const VkResult r = vkCreateGraphicsPipelines(m_core->device, m_pipelineCache, 1, &ci, nullptr, &made);
                 if (r != VK_SUCCESS)
                 {
-                    std::fprintf(stderr, "[rhi] pipeline '%s' failed (%s)\n", p.name.c_str(), vkResultName(r));
+                    // the variant's state: which combination a driver refuses (the Adreno 750 refused some 'gs draw'
+                    // variants with VK_ERROR_UNKNOWN, docs/ANDROID.md "Vulkan on a phone")
+                    const VkPipelineColorBlendAttachmentState *b = cb.attachmentCount ? cb.pAttachments : nullptr;
+                    std::fprintf(stderr, "[rhi] pipeline '%s' failed (%s): topology %d, samples %d, depth clamp %d, color format %d, "
+                                 "depth format %d, blend %d (src %d dst %d op %d / alpha src %d dst %d op %d, mask 0x%x)\n",
+                                 p.name.c_str(), vkResultName(r), static_cast<int>(ia.topology), static_cast<int>(ms.rasterizationSamples),
+                                 static_cast<int>(rs.depthClampEnable), static_cast<int>(color), static_cast<int>(depth),
+                                 b ? static_cast<int>(b->blendEnable) : -1, b ? static_cast<int>(b->srcColorBlendFactor) : -1,
+                                 b ? static_cast<int>(b->dstColorBlendFactor) : -1, b ? static_cast<int>(b->colorBlendOp) : -1,
+                                 b ? static_cast<int>(b->srcAlphaBlendFactor) : -1, b ? static_cast<int>(b->dstAlphaBlendFactor) : -1,
+                                 b ? static_cast<int>(b->alphaBlendOp) : -1, b ? static_cast<unsigned>(b->colorWriteMask) : 0u);
                     made = VK_NULL_HANDLE;
                 }
                 p.variants[key] = made;
@@ -2660,6 +3282,7 @@ namespace rhi
                                  : VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
                     return;
                 case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+                case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: // the compat profile's (1.1)
                     stage = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
                     access = src ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
                                  : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -2707,11 +3330,24 @@ namespace rhi
                 b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 b.image = image;
                 b.subresourceRange = {aspect, baseLevel, levels, 0, 1};
+                ++m_stats.barriers;
+                if (m_compat) // vkCmdPipelineBarrier (synchronization2 is 1.3)
+                {
+                    VkImageMemoryBarrier b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                    b1.srcAccessMask = access1(b.srcAccessMask);
+                    b1.dstAccessMask = access1(b.dstAccessMask);
+                    b1.oldLayout = from;
+                    b1.newLayout = to;
+                    b1.srcQueueFamilyIndex = b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b1.image = image;
+                    b1.subresourceRange = b.subresourceRange;
+                    vkCmdPipelineBarrier(cmd, stage1(b.srcStageMask, true), stage1(b.dstStageMask, false), 0, 0, nullptr, 0, nullptr, 1, &b1);
+                    return;
+                }
                 VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
                 di.imageMemoryBarrierCount = 1;
                 di.pImageMemoryBarriers = &b;
                 vkCmdPipelineBarrier2(cmd, &di);
-                ++m_stats.barriers;
             }
 
             // The whole texture into `to`; a write-after-write barrier when it is there already (a copy after a copy)
@@ -2740,6 +3376,14 @@ namespace rhi
             void memoryBarrier(VkCommandBuffer cmd, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
                                VkAccessFlags2 dstAccess)
             {
+                if (m_compat)
+                {
+                    VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    b1.srcAccessMask = access1(srcAccess);
+                    b1.dstAccessMask = access1(dstAccess);
+                    vkCmdPipelineBarrier(cmd, stage1(srcStage, true), stage1(dstStage, false), 0, 1, &b1, 0, nullptr, 0, nullptr);
+                    return;
+                }
                 VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 b.srcStageMask = srcStage;
                 b.srcAccessMask = srcAccess;
@@ -2794,7 +3438,9 @@ namespace rhi
                 vkGetPhysicalDeviceQueueFamilyProperties(m_core->physical, &count, families.data());
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(m_core->physical, &props);
-                if (!hostReset || m_queueFamily >= count || !families[m_queueFamily].timestampValidBits)
+                // the compat profile has no host query reset (1.2): its queries are reset in the frame's commands instead
+                // (beginFrame; docs/ANDROID.md "Speed and memory" - the GPU's time per pass on GPU-bound phones)
+                if ((!hostReset && !m_compat) || m_queueFamily >= count || !families[m_queueFamily].timestampValidBits)
                 {
                     std::fprintf(stderr, "[gpu-timing] this GPU / driver has no usable timestamps\n");
                     return;
@@ -2809,7 +3455,8 @@ namespace rhi
                     qi.queryCount = kQueries;
                     if (vkCreateQueryPool(m_core->device, &qi, nullptr, &slot.pool) != VK_SUCCESS)
                         return;
-                    vkResetQueryPool(m_core->device, slot.pool, 0, kQueries);
+                    if (!m_compat)
+                        vkResetQueryPool(m_core->device, slot.pool, 0, kQueries);
                 }
                 m_timer.on = true;
             }
@@ -2817,10 +3464,15 @@ namespace rhi
             uint32_t timestamp()
             {
                 auto &slot = m_timer.slots[m_core->frame];
-                if (!m_recording || slot.used >= kQueries)
+                // timing asked for but not set up (no timestamps; the compat profile's 1.1 device: no host query reset,
+                // no vkCmdWriteTimestamp2) - a null call on the first frame before
+                if (!m_timer.on || !slot.pool || !m_recording || slot.used >= kQueries)
                     return kNoQuery;
                 const uint32_t q = slot.used++;
-                vkCmdWriteTimestamp2(m_cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.pool, q);
+                if (m_compat)
+                    vkCmdWriteTimestamp(m_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.pool, q);
+                else
+                    vkCmdWriteTimestamp2(m_cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.pool, q);
                 return q;
             }
 
@@ -2845,7 +3497,8 @@ namespace rhi
                                 ++total.second;
                             }
                     }
-                    vkResetQueryPool(m_core->device, slot.pool, 0, slot.used);
+                    if (!m_compat) // the compat profile resets them in the next frame's commands (beginFrame)
+                        vkResetQueryPool(m_core->device, slot.pool, 0, slot.used);
                 }
                 slot.used = 0;
                 slot.spans.clear();
@@ -2982,6 +3635,27 @@ namespace rhi
                 return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties &e) { return std::strcmp(e.extensionName, name) == 0; });
             }
             bool m_debugUtils = false;
+            // the compat profile (docs/ANDROID.md "Compat profile"): pickDevice's choice; the instance's version; the
+            // depth layout
+            bool m_compat = false;
+            uint32_t m_apiVersion = VK_API_VERSION_1_3;
+            VkImageLayout m_depthLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            VkDescriptorUpdateTemplate m_setTemplate = VK_NULL_HANDLE;
+            struct
+            {
+                bool valid = false;
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                uint32_t offsets[kUniformSlots] = {};
+            } m_compatBound; // the set and offsets this command buffer has bound (compat)
+            struct
+            {
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                uint64_t frame = 0; // the frame serial it belongs to (its pool is reset with the slot)
+                SetContents contents;
+            } m_lastSet; // the last set the compat cache handed out
+            std::map<std::array<uint32_t, 5>, VkRenderPass> m_renderPasses;    // formats, samples, load operations
+            std::map<std::array<uint64_t, 5>, VkFramebuffer> m_framebuffers;   // pass, views, size
+            std::unordered_map<const void *, std::vector<std::array<uint64_t, 5>>> m_framebuffersOf; // by texture / swapchain
             bool m_anisotropy = false;
             float m_maxAnisotropy = 1.0f;
             std::string m_adapterName;
@@ -3019,6 +3693,12 @@ namespace rhi
             std::vector<VkSemaphore> m_renderDone; // per image
             uint32_t m_imageIndex = kNoImage;
             bool m_waitAcquire = false, m_swapchainDirty = false;
+            char m_dirtyWhy[64] = {}; // why the swapchain is made again (its log line)
+            bool m_transformMismatch = false; // the swapchain's transform is not the screen's: SUBOPTIMAL is expected
+            bool m_surfaceLost = false;       // the window's surface is gone (Android's background): made again
+            std::atomic<bool> m_windowLost{false}; // windowSurfaceLost (any thread): m_surfaceLost at the next acquire
+            uint32_t m_surfaceRetries = 0;    // frames without a window surface since it was lost
+            bool (*m_createSurface)(void *instance, uint64_t *surface) = nullptr;
             PresentMode m_presentMode = PresentMode::Immediate;
             uint32_t m_width = 0, m_height = 0;
             std::unique_ptr<VkTexture> m_offscreenBack;
@@ -3103,11 +3783,12 @@ namespace rhi
     std::vector<Gpu> listVulkanGpus()
     {
         // an instance of its own, only to list the cards (before the settings load, so before the device exists)
-        if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3)
+        // (Vulkan 1.1: the compat profile's cards are in the list too, docs/ANDROID.md "Compat profile")
+        if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_1)
             return {};
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Vice City Stories";
-        app.apiVersion = VK_API_VERSION_1_3;
+        app.apiVersion = volkGetInstanceVersion() < VK_API_VERSION_1_3 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_3;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
         VkInstance instance = VK_NULL_HANDLE;

@@ -84,6 +84,32 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_draw_ps5_dual_noz.h"
 #include "spirv/gs_draw_ps6_noz.h"
 #include "spirv/gs_draw_ps6_dual_noz.h"
+// the compat profile's (src/render/CMakeLists.txt: Vulkan 1.1, VCS_COMPAT=1; no dual-source pixel shaders)
+#include "spirv_compat/gs_draw_vs.h"
+#include "spirv_compat/gs_world_vs.h"
+#include "spirv_compat/gs_lit_vs.h"
+#include "spirv_compat/gs_draw_ps0.h"
+#include "spirv_compat/gs_draw_ps1.h"
+#include "spirv_compat/gs_draw_ps2.h"
+#include "spirv_compat/gs_draw_ps3.h"
+#include "spirv_compat/gs_draw_ps4.h"
+#include "spirv_compat/gs_draw_ps5.h"
+#include "spirv_compat/gs_draw_ps6.h"
+#include "spirv_compat/gs_quad_vs.h"
+#include "spirv_compat/gs_blit_ps.h"
+#include "spirv_compat/gs_fill_color_ps.h"
+#include "spirv_compat/gs_fill_depth_ps.h"
+#include "spirv_compat/present_vs.h"
+#include "spirv_compat/present_ps.h"
+#include "spirv_compat/ui_vs.h"
+#include "spirv_compat/ui_ps.h"
+#include "spirv_compat/gs_draw_ps0_noz.h"
+#include "spirv_compat/gs_draw_ps1_noz.h"
+#include "spirv_compat/gs_draw_ps2_noz.h"
+#include "spirv_compat/gs_draw_ps3_noz.h"
+#include "spirv_compat/gs_draw_ps4_noz.h"
+#include "spirv_compat/gs_draw_ps5_noz.h"
+#include "spirv_compat/gs_draw_ps6_noz.h"
 #endif
 #if defined(VCS_HAVE_METAL)
 #include "msl/gs_draw_vs.h"
@@ -129,7 +155,7 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 
 namespace render
 {
-    const GsShaders &gsShaders(rhi::Backend backend)
+    const GsShaders &gsShaders(rhi::Backend backend, bool compat)
     {
 #if defined(VCS_HAVE_D3D11)
         static const GsShaders dxbc{
@@ -198,6 +224,39 @@ namespace render
                 {{kGsDrawPS6NoZ_spv, sizeof(kGsDrawPS6NoZ_spv)}, {kGsDrawPS6DualNoZ_spv, sizeof(kGsDrawPS6DualNoZ_spv)}},
             },
         };
+        static const GsShaders spirvCompat{
+            {kGsDrawVSCompat_spv, sizeof(kGsDrawVSCompat_spv)},
+            {kGsWorldVSCompat_spv, sizeof(kGsWorldVSCompat_spv)},
+            {kGsLitVSCompat_spv, sizeof(kGsLitVSCompat_spv)},
+            {
+                {{kGsDrawPS0Compat_spv, sizeof(kGsDrawPS0Compat_spv)}, {kGsDrawPS0Compat_spv, sizeof(kGsDrawPS0Compat_spv)}},
+                {{kGsDrawPS1Compat_spv, sizeof(kGsDrawPS1Compat_spv)}, {kGsDrawPS1Compat_spv, sizeof(kGsDrawPS1Compat_spv)}},
+                {{kGsDrawPS2Compat_spv, sizeof(kGsDrawPS2Compat_spv)}, {kGsDrawPS2Compat_spv, sizeof(kGsDrawPS2Compat_spv)}},
+                {{kGsDrawPS3Compat_spv, sizeof(kGsDrawPS3Compat_spv)}, {kGsDrawPS3Compat_spv, sizeof(kGsDrawPS3Compat_spv)}},
+                {{kGsDrawPS4Compat_spv, sizeof(kGsDrawPS4Compat_spv)}, {kGsDrawPS4Compat_spv, sizeof(kGsDrawPS4Compat_spv)}},
+                {{kGsDrawPS5Compat_spv, sizeof(kGsDrawPS5Compat_spv)}, {kGsDrawPS5Compat_spv, sizeof(kGsDrawPS5Compat_spv)}},
+                {{kGsDrawPS6Compat_spv, sizeof(kGsDrawPS6Compat_spv)}, {kGsDrawPS6Compat_spv, sizeof(kGsDrawPS6Compat_spv)}},
+            },
+            {kGsQuadVSCompat_spv, sizeof(kGsQuadVSCompat_spv)},
+            {kGsBlitPSCompat_spv, sizeof(kGsBlitPSCompat_spv)},
+            {kGsFillColorPSCompat_spv, sizeof(kGsFillColorPSCompat_spv)},
+            {kGsFillDepthPSCompat_spv, sizeof(kGsFillDepthPSCompat_spv)},
+            {kPresentVSCompat_spv, sizeof(kPresentVSCompat_spv)},
+            {kPresentPSCompat_spv, sizeof(kPresentPSCompat_spv)},
+            {kUiVSCompat_spv, sizeof(kUiVSCompat_spv)},
+            {kUiPSCompat_spv, sizeof(kUiPSCompat_spv)},
+            {
+                {{kGsDrawPS0NoZCompat_spv, sizeof(kGsDrawPS0NoZCompat_spv)}, {kGsDrawPS0NoZCompat_spv, sizeof(kGsDrawPS0NoZCompat_spv)}},
+                {{kGsDrawPS1NoZCompat_spv, sizeof(kGsDrawPS1NoZCompat_spv)}, {kGsDrawPS1NoZCompat_spv, sizeof(kGsDrawPS1NoZCompat_spv)}},
+                {{kGsDrawPS2NoZCompat_spv, sizeof(kGsDrawPS2NoZCompat_spv)}, {kGsDrawPS2NoZCompat_spv, sizeof(kGsDrawPS2NoZCompat_spv)}},
+                {{kGsDrawPS3NoZCompat_spv, sizeof(kGsDrawPS3NoZCompat_spv)}, {kGsDrawPS3NoZCompat_spv, sizeof(kGsDrawPS3NoZCompat_spv)}},
+                {{kGsDrawPS4NoZCompat_spv, sizeof(kGsDrawPS4NoZCompat_spv)}, {kGsDrawPS4NoZCompat_spv, sizeof(kGsDrawPS4NoZCompat_spv)}},
+                {{kGsDrawPS5NoZCompat_spv, sizeof(kGsDrawPS5NoZCompat_spv)}, {kGsDrawPS5NoZCompat_spv, sizeof(kGsDrawPS5NoZCompat_spv)}},
+                {{kGsDrawPS6NoZCompat_spv, sizeof(kGsDrawPS6NoZCompat_spv)}, {kGsDrawPS6NoZCompat_spv, sizeof(kGsDrawPS6NoZCompat_spv)}},
+            },
+        };
+        if (backend == rhi::Backend::Vulkan && compat)
+            return spirvCompat;
         if (backend == rhi::Backend::Vulkan)
             return spirv;
 #endif
@@ -237,6 +296,7 @@ namespace render
             return msl;
 #endif
         (void)backend;
+        (void)compat;
         static const GsShaders none{};
         return none;
     }

@@ -145,6 +145,10 @@ namespace rhi
         uint8_t writeMask = 0xF; // RGBA bits
     };
 
+    // Blending as a backend sets it: off when nothing is written (the same pixels, and Adreno's driver loses the
+    // device on blend on with a write mask of 0 - docs/ANDROID.md "Vulkan on a phone"). VCS_SELFTEST checks the rule.
+    constexpr bool blendActive(const BlendState &b) { return b.enable && (b.writeMask & 0xF) != 0; }
+
     enum class Compare : uint8_t
     {
         Never,
@@ -272,6 +276,16 @@ namespace rhi
         bool offscreen = false; // Vulkan / Metal: no swapchain, the back buffer is a texture (hidden windows: test runs)
     };
 
+    // What a device can do beyond plain blending and clipping. The renderer was written against D3D11, which has all of
+    // it; the Vulkan backend's compat profile (older phone GPUs, docs/ANDROID.md "Compat profile"; PS2X_VK_COMPAT=1
+    // forces it on a desktop) has none, and the renderer then works without it.
+    struct DeviceCaps
+    {
+        bool dualSourceBlend = true; // BlendFactor::Src1Alpha / InvSrc1Alpha
+        bool depthClamp = true;      // PipelineDesc::depthClip = false
+        bool compatShaders = false;  // the shaders built for the compat profile (render::gsShaders: no clip distances)
+    };
+
     class Device
     {
     public:
@@ -279,6 +293,7 @@ namespace rhi
 
         virtual Backend backend() const = 0;
         virtual const std::string &adapterName() const = 0;
+        virtual DeviceCaps caps() const { return {}; }
 
         // ---- resources --------------------------------------------------------------------------------------------
         // `data`: initial contents, rows top-down, `rowPitch` bytes apart (0 = tightly packed).
@@ -343,6 +358,15 @@ namespace rhi
         // The input snapshot time (steady_clock ns) of the frame about to be presented: a backend that can tell when the
         // GPU finished it reports the input-to-screen delay (Vulkan: PS2X_RHI_STATS). Before present.
         virtual void setFrameInputTime(int64_t) {}
+        // The window's surface went away (Android destroys it in the background): the next frame drops the swapchain and
+        // the surface and makes new ones from the window, instead of waiting for the driver to report it - a Mali
+        // driver could first refuse a swapchain on the old surface (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR), once into
+        // a lost device (docs/ANDROID.md "Speed and memory"). Any thread; nothing to do for a backend without a window
+        // surface of its own.
+        virtual void windowSurfaceLost() {}
+        // The device still holds the window (a surface or a swapchain on it): after windowSurfaceLost, false once it let
+        // go (the presenter then answers platform::windowSurfaceReleased). The thread that presents.
+        virtual bool windowSurfaceHeld() const { return false; }
 
         // ---- Dear ImGui renderer (the ImGui context belongs to the platform layer) ---------------------------------
         virtual bool uiInit() = 0;

@@ -3,6 +3,7 @@
 #include "runtime/ps2_present.h" // [gta-recomp] ps2NoteFramesTaken
 #include "runtime/ps2_perf.h" // [gta-recomp]
 #include "runtime/gs/gs_hw.h"
+#include "runtime/gs/gs_blend.h" // [gta-recomp] the GS blend as fixed-function state (and without dual-source blending)
 #include "runtime/gs/ps2_gs_memory.h" // [gta-recomp] RectBlocks (lazy uploads)
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_draw_source.h" // [gta-recomp] DrawSources
@@ -737,79 +738,12 @@ namespace
     };
 
     // GS blend (A - B) * C / 128 + D as a fixed-function blend (C from the shader's second output); false when not
-    // expressible (drawn unblended).
-    struct GsBlend
-    {
-        bool enable = false;
-        rhi::BlendFactor src = rhi::BlendFactor::One;
-        rhi::BlendFactor dst = rhi::BlendFactor::Zero;
-        rhi::BlendOp op = rhi::BlendOp::Add;
-        int premul = 0; // 0: none, 1: rgb *= C, 2: rgb *= 1 + C
-    };
+    // expressible (drawn unblended). [gta-recomp] The table lives in runtime/gs/gs_blend.h with its form for a device
+    // without dual-source blending (the Vulkan compat profile, docs/ANDROID.md "Compat profile"), which VCS_SELFTEST
+    // checks against it.
+    using ps2gs::GsBlend;
 
-    bool gsBlend(const HwState &s, GsBlend &b)
-    {
-        using F = rhi::BlendFactor;
-        using O = rhi::BlendOp;
-        b = GsBlend{};
-        if (!s.abe)
-            return true;
-        const int A = s.ba, B = s.bb, D = s.bd;
-        O op = O::Add;
-        F src = F::One, dst = F::Zero;
-        if (A == B)
-        {
-            // (X - X) * C + D = D
-            if (D == 0) { src = F::One; dst = F::Zero; }
-            else if (D == 1) { src = F::Zero; dst = F::One; }
-            else { src = F::Zero; dst = F::Zero; }
-        }
-        else if (A == 0 && B == 1)
-        {
-            if (D == 1) { src = F::Src1Alpha; dst = F::InvSrc1Alpha; }                          // Cs*C + Cd*(1-C)
-            else if (D == 0) { b.premul = 2; op = O::Subtract; src = F::One; dst = F::Src1Alpha; } // Cs*(1+C) - Cd*C
-            else { src = F::Src1Alpha; dst = F::Src1Alpha; op = O::Subtract; }                 // (Cs - Cd)*C
-        }
-        else if (A == 0 && B == 2)
-        {
-            b.premul = 1; // Cs*C + D
-            src = F::One;
-            dst = (D == 1) ? F::One : F::Zero;
-            if (D == 0) { b.premul = 2; src = F::One; dst = F::Zero; }
-        }
-        else if (A == 1 && B == 0)
-        {
-            if (D == 0) { src = F::InvSrc1Alpha; dst = F::Src1Alpha; } // Cs*(1-C) + Cd*C
-            else return false;
-        }
-        else if (A == 2 && B == 0)
-        {
-            b.premul = 1; // D - Cs*C
-            if (D == 1) { op = O::ReverseSubtract; src = F::One; dst = F::One; }
-            else { src = F::Zero; dst = F::Zero; }
-        }
-        else if (A == 2 && B == 1)
-        {
-            if (D == 1) { src = F::Zero; dst = F::InvSrc1Alpha; }                               // Cd*(1-C)
-            else if (D == 0) { op = O::ReverseSubtract; src = F::One; dst = F::Src1Alpha; }       // Cs - Cd*C
-            else return false;
-        }
-        else if (A == 1 && B == 2)
-        {
-            if (D == 0) { src = F::One; dst = F::Src1Alpha; }  // Cs + Cd*C
-            else if (D == 2) { src = F::Zero; dst = F::Src1Alpha; } // Cd*C
-            else return false;
-        }
-        else
-        {
-            return false;
-        }
-        b.enable = true;
-        b.src = src;
-        b.dst = dst;
-        b.op = op;
-        return true;
-    }
+    bool gsBlend(const HwState &s, GsBlend &b) { return ps2gs::gsBlend(s.abe, static_cast<int>(s.ba), static_cast<int>(s.bb), static_cast<int>(s.bd), b); }
 
     // F12 / PS2X_HW_DUMP: one line per draw of the dumped frame (state + bounds).
     void logDraw(const Frame &f, const DrawCmd &d)
@@ -863,7 +797,7 @@ namespace
         RhiExecutor(rhi::Device &device, uint32_t scale, uint32_t msaa, uint32_t anisotropy)
             : m_dev(device), m_scale(scale), m_msaa(msaa), m_anisotropy(anisotropy > 1u ? anisotropy : 0u)
         {
-            const render::GsShaders &sh = render::gsShaders(m_dev.backend()); // [gta-recomp] the device's backend (DXBC / SPIR-V)
+            const render::GsShaders &sh = render::gsShaders(m_dev); // [gta-recomp] the device's backend (DXBC / SPIR-V) and profile (Vulkan compat)
             m_drawCb = m_dev.createBuffer({sizeof(DrawConstants), rhi::BufferUsage::Constant, true, "gs draw constants"});
             m_quadCb = m_dev.createBuffer({sizeof(QuadConstants), rhi::BufferUsage::Constant, true, "gs quad constants"});
             m_worldCb = m_dev.createBuffer({128u * sizeof(float), rhi::BufferUsage::Constant, true, "gs native draw constants"});
@@ -873,6 +807,17 @@ namespace
                 for (int v = 0; v < 2; ++v)
                     m_gatherSampler[u][v] = m_dev.createSampler({rhi::Filter::Nearest, u ? rhi::Wrap::Repeat : rhi::Wrap::Clamp,
                                                                  v ? rhi::Wrap::Repeat : rhi::Wrap::Clamp});
+            // [gta-recomp] the post effects' reads of their own buffers through the hardware's bilinear filter, per wrap
+            // mode (U, V: repeat / clamp) - the trails read theirs with REPEAT, the bloom's add with CLAMP (ps2gs::postHwSampling;
+            // chosen per device here, so a renderer made again on another backend / profile chooses again)
+            m_postHw = ps2gs::postHwSampling(m_dev.caps().compatShaders, std::getenv("PS2X_HW_POST_SAMPLER"));
+            if (m_postHw)
+                for (int u = 0; u < 2; ++u)
+                    for (int v = 0; v < 2; ++v)
+                        m_postSampler[u][v] = m_dev.createSampler({rhi::Filter::Linear, u ? rhi::Wrap::Repeat : rhi::Wrap::Clamp,
+                                                                   v ? rhi::Wrap::Repeat : rhi::Wrap::Clamp});
+            std::fprintf(stderr, "[gs-hw] post effects read their buffers %s\n",
+                         m_postHw ? "through the hardware sampler" : "with the GS's exact filter");
             if (m_anisotropy) // [gta-recomp] per wrap mode (U, V: repeat / clamp)
                 for (int u = 0; u < 2; ++u)
                     for (int v = 0; v < 2; ++v)
@@ -1615,6 +1560,20 @@ namespace
             return forced == 1;
         }
 
+        // [gta-recomp] Native draws keep depth outside 0..1 (clamped, D3D11's DepthClipEnable = FALSE) - except on a device
+        // without depth clamp (the Vulkan compat profile, docs/ANDROID.md "Compat profile"), where it is clipped: the
+        // vertex depth is min(z, 1) and the PS2 clip planes cut the rest, so no pixel should differ.
+        // PS2X_HW_DEPTH_CLIP=1 clips on any device: the check that it is so (scenes.py compare against a run without
+        // it).
+        bool nativeDepthClip() const
+        {
+            static const bool forced = [] {
+                const char *e = std::getenv("PS2X_HW_DEPTH_CLIP");
+                return e && *e == '1';
+            }();
+            return forced || !m_dev.caps().depthClamp;
+        }
+
         rhi::Pipeline &drawPipeline(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite, uint8_t mode,
                                     uint8_t sample = 0)
         {
@@ -1627,7 +1586,7 @@ namespace
             std::unique_ptr<rhi::Pipeline> &p = m_drawPipelines[key];
             if (!p)
             {
-                const render::GsShaders &sh = render::gsShaders(m_dev.backend()); // [gta-recomp] the device's backend (DXBC / SPIR-V)
+                const render::GsShaders &sh = render::gsShaders(m_dev); // [gta-recomp] the device's backend (DXBC / SPIR-V) and profile (Vulkan compat)
                 rhi::PipelineDesc d;
                 // [gta-recomp] the pixel shader built for the draw's texture read (drawSampleMode)
                 // [gta-recomp] ... and without the depth output where the rasterised depth does (shaderDepth)
@@ -1643,7 +1602,7 @@ namespace
                     };
                     d.stride = 48;
                     d.topology = rhi::Topology::TriangleStrip;
-                    d.depthClip = false;
+                    d.depthClip = nativeDepthClip();
                 }
                 else if (mode == 3)
                 {
@@ -1656,7 +1615,7 @@ namespace
                     };
                     d.stride = 32;
                     d.topology = rhi::Topology::TriangleStrip;
-                    d.depthClip = false; // the PS2 clip planes come as clip distances
+                    d.depthClip = nativeDepthClip(); // the PS2 clip planes come as clip distances
                 }
                 else
                 {
@@ -1680,7 +1639,14 @@ namespace
                 d.depth.test = depthTest;
                 d.depth.write = depthTest && zwrite;
                 d.depth.func = ztst == 1 ? rhi::Compare::Always : ztst == 2 ? rhi::Compare::GreaterEqual : rhi::Compare::Greater;
-                d.name = "gs draw";
+                // [gta-recomp] the shader variant in the name: a driver that refuses one says which (the Adreno 750,
+                // docs/ANDROID.md "Vulkan on a phone")
+                {
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "gs draw (mode %u, sample %u%s%s)", mode, sample, dual ? ", dual" : "",
+                                  shaderDepth() ? ", shader depth" : "");
+                    d.name = name;
+                }
                 const auto made = ps2x::hostNow();
                 p = m_dev.createPipeline(d);
                 // [gta-recomp] PS2X_HW_LOG_PIPELINES=1: each draw pipeline as it is made, with the time it took (a first
@@ -1899,6 +1865,24 @@ namespace
             return on;
         }
 
+        // [gta-recomp] PS2X_HW_POSTFX_SKIP=b|t|bt: the bloom / trails chain is recognised and then not drawn at all - a
+        // measurement switch (the picture lacks the effect): what each costs the whole frame on a small GPU, where a
+        // tiler's timestamps can give the scene's own work to the pass after it (docs/ANDROID.md "Speed and memory")
+        static unsigned postSkip() // bit 0 bloom, bit 1 trails, bit 2 their write-backs (w), bit 3 the trails' strips (s)
+        {
+            static const unsigned skip = [] {
+                const char *e = std::getenv("PS2X_HW_POSTFX_SKIP");
+                unsigned m = 0;
+                for (const char *p = e ? e : ""; *p; ++p)
+                    m |= *p == 'b' ? 1u : *p == 't' ? 2u : *p == 'w' ? 4u : *p == 's' ? 8u : 0u;
+                if (m)
+                    std::fprintf(stderr, "[gs-hw] PS2X_HW_POSTFX_SKIP: %s%s%s left out (a measurement: the picture lacks it)\n",
+                                 (m & 1u) ? "bloom " : "", (m & 2u) ? "trails " : "", (m & 4u) ? "write-backs " : "");
+                return m;
+            }();
+            return skip;
+        }
+
         static bool blendIs(const HwState &s, unsigned a, unsigned b, unsigned c, unsigned d)
         {
             return s.abe && s.ba == a && s.bb == b && s.bc == c && s.bd == d;
@@ -1990,6 +1974,8 @@ namespace
         // what the recorded chain leaves in the effect buffers (VRAM) for later readers: the native buffer, squeezed
         void postWriteBack(rhi::Texture *native, uint32_t fbp, uint32_t fbw, uint32_t w, uint32_t h)
         {
+            if (postSkip() & 4u) // PS2X_HW_POSTFX_SKIP=w: the copies back left out (a measurement)
+                return;
             Rt &rt = rtFor(fbp, fbw, h);
             rt.dirty = true;
             blit(*native, {0.0f, 0.0f, 1.0f, 1.0f}, *rt.color, 0, 0, px(static_cast<float>(w), rt.scale.x), px(static_cast<float>(h), rt.scale.y),
@@ -2243,6 +2229,8 @@ namespace
             if (passes.empty() || !add || add->s.fbp != frame || !add->s.tme || !add->s.texIsRt || add->s.rtFbp != last ||
                 !blendIs(add->s, 0u, 2u, 2u, 1u))
                 return 0;
+            if (postSkip() & 1u)
+                return k + 1 - ci;
             const float w = std::max(1.0f, g_aspectWidening.load(std::memory_order_relaxed));
             const uint32_t bw = static_cast<uint32_t>(std::lround(256.0f * w)), bh = 256u;
             rhi::Texture *bufs[2] = {postBuffer(m_postBloom[0], bw, bh, "gs post bloom 0"), postBuffer(m_postBloom[1], bw, bh, "gs post bloom 1")};
@@ -2282,6 +2270,8 @@ namespace
             const DrawCmd *tint = drawAt(f, ci + 2);
             if (!back(tint) || !blendIs(tint->s, 0u, 2u, 2u, 1u))
                 tint = nullptr;
+            if (postSkip() & 2u)
+                return tint ? 3u : 2u;
             const float w = std::max(1.0f, g_aspectWidening.load(std::memory_order_relaxed));
             const uint32_t th = std::max<uint32_t>(down->s.scy1, 1u);
             rhi::Texture *t = postBuffer(m_postTrails, static_cast<uint32_t>(std::lround(512.0f * w)), th, "gs post trails");
@@ -2291,6 +2281,8 @@ namespace
             std::vector<PostItem> items;
             postAdd(items, f, down, t, nullptr, w, 0.0f);
             postAdd(items, f, blend, nullptr, t, w, 512.0f);
+            if (postSkip() & 8u) // PS2X_HW_POSTFX_SKIP=s: the smear strips left out, the downsample and tint kept
+                items.pop_back();
             if (tint)
                 postAdd(items, f, tint, nullptr, t, w, 512.0f);
             postRun(items, w, log, "trails");
@@ -2555,6 +2547,18 @@ namespace
                 if (hwSampler)
                     c.linearIipFgeAte[0] = gather;
             }
+            // [gta-recomp] The post effects' bilinear reads of their own native buffers (the trails' strips and tint with
+            // REPEAT, the bloom's add with CLAMP; the bloom's taps are point-sampled and stay exact) through one hardware
+            // bilinear sample instead of the GS's four loads - the same texel centres (uv / size) and the same wrap, the
+            // filter weights' precision the hardware's. On the compat profile (small GPUs) by default
+            // (ps2gs::postHwSampling, PS2X_HW_POST_SAMPLER=exact|hw; docs/ANDROID.md "Speed and memory"). The region
+            // modes keep the exact path (the hardware has no region wrap)
+            if (!hwSampler && m_postHw && layer && layer->texture && s.tme && s.linear && s.wms <= 1u && s.wmt <= 1u)
+                if (rhi::Sampler *ps = m_postSampler[s.wms == 0u ? 1 : 0][s.wmt == 0u ? 1 : 0].get())
+                {
+                    hwSampler = ps;
+                    c.linearIipFgeAte[0] = 2;
+                }
             static const bool afLog = std::getenv("PS2X_HW_ANISO_LOG") != nullptr; // which textured draws take it
             if (afLog && s.tme && !s.texIsRt)
             {
@@ -2629,6 +2633,64 @@ namespace
                 mask &= 7u; // the shown picture stays opaque (the GS writes the source alpha, the window would show it)
             bool zwrite = depthOn && !s.zmsk;
 
+            // [gta-recomp] PS2X_HW_SKIP_SAMPLE=<digits> / PS2X_HW_SKIP_MODE=<digits>: draws of those sample modes
+            // (drawSampleMode as specialised: 1 no texture ... 6 a render target) or draw modes (0 triangles, 1 lines,
+            // 2 points, 3 native world, 4 native lit) are not drawn - a bisecting aid for a driver that crashes on one
+            // kind of draw (the Adreno 750's lost device, docs/ANDROID.md "Vulkan on a phone")
+            static const auto digits = [](const char *name) {
+                unsigned m = 0;
+                if (const char *e = std::getenv(name))
+                    for (; *e; ++e)
+                        if (*e >= '0' && *e <= '7')
+                            m |= 1u << (*e - '0');
+                return m;
+            };
+            static const unsigned skipSample = digits("PS2X_HW_SKIP_SAMPLE"), skipMode = digits("PS2X_HW_SKIP_MODE");
+            if ((skipMode >> (s.mode & 7u)) & 1u)
+                return;
+            if (skipSample && ((skipSample >> drawSampleMode(c)) & 1u))
+                return;
+            // [gta-recomp] PS2X_HW_LOG_KINDS=1: one line per new kind of draw (blend, mask, depth, mode, sample) the first
+            // time it comes, with its size and first vertex - the last new kinds before a driver's lost device are the
+            // suspects (docs/ANDROID.md "Vulkan on a phone")
+            // PS2X_HW_SKIP_KIND=<hex,...>: those kinds (the log's keys) are not drawn
+            static const bool logKinds = std::getenv("PS2X_HW_LOG_KINDS") != nullptr;
+            static const std::unordered_set<uint64_t> skipKinds = [] {
+                std::unordered_set<uint64_t> out;
+                if (const char *e = std::getenv("PS2X_HW_SKIP_KIND"))
+                {
+                    char *end = nullptr;
+                    for (const char *p = e; *p; p = *end ? end + 1 : end)
+                    {
+                        const uint64_t kind = std::strtoull(p, &end, 16);
+                        if (end == p)
+                            break; // not a number: nothing more (never kind 0 by mistake)
+                        out.insert(kind);
+                    }
+                }
+                return out;
+            }();
+            if (logKinds || !skipKinds.empty())
+            {
+                static std::unordered_set<uint64_t> seen;
+                static std::mutex seenMutex; // debug only: the draw paths may run on more than one thread
+                std::lock_guard<std::mutex> seenLock(seenMutex);
+                const uint64_t kind = (uint64_t(b.enable) | (uint64_t(b.src) << 1) | (uint64_t(b.dst) << 6) | (uint64_t(b.op) << 11) |
+                                       (uint64_t(mask) << 14) | (uint64_t(depthOn) << 18) | (uint64_t(s.ztst & 3u) << 19) |
+                                       (uint64_t(zwrite) << 21) | (uint64_t(s.mode & 7u) << 22) | (uint64_t(drawSampleMode(c)) << 25) |
+                                       (uint64_t(s.ate) << 28) | (uint64_t(s.atst & 7u) << 29) | (uint64_t(s.afail & 3u) << 32));
+                if (skipKinds.count(kind))
+                    return;
+                if (logKinds && seen.insert(kind).second)
+                {
+                    std::fprintf(stderr, "[gs-hw] new draw kind %09llx: %u vertices from %u, mode %u, sample %u, blend %d (%d %d op %d), "
+                                 "mask 0x%x, depth %d ztst %u zwrite %d, ate %u atst %u afail %u\n",
+                                 static_cast<unsigned long long>(kind), count, first, s.mode, drawSampleMode(c), b.enable ? 1 : 0,
+                                 static_cast<int>(b.src), static_cast<int>(b.dst), static_cast<int>(b.op), mask, depthOn ? 1 : 0,
+                                 s.ztst, zwrite ? 1 : 0, s.ate, s.atst, s.afail);
+                    std::fflush(stderr);
+                }
+            }
             // pass 1: pixels passing the alpha test (or all of them)
             auto submit = [&](rhi::Pipeline &pipeline)
             {
@@ -2641,10 +2703,50 @@ namespace
                 m_dev.setTexture(0, tex, hwSampler);
                 m_dev.draw(count, first);
             };
+            // [gta-recomp] a device without dual-source blending (the Vulkan compat profile, docs/ANDROID.md
+            // "Compat profile"): the blend as runtime/gs/gs_blend.h compatBlend gives it - C per draw through the blend
+            // constant, C = As through the shader's alpha and SrcAlpha, and then the alpha written by a second draw of
+            // its own on the pixels the first one drew (the same depth test; GREATER becomes GEQUAL after the first
+            // draw wrote the depth)
+            const bool compat = !m_dev.caps().dualSourceBlend && ps2gs::needsDualSource(b);
+            auto drawWith = [&](uint8_t writeMask, bool depthWrite)
+            {
+                if (!compat)
+                {
+                    submit(drawPipeline(b, writeMask, depthOn, s.ztst, depthWrite, s.mode, drawSampleMode(c)));
+                    return;
+                }
+                const ps2gs::CompatBlend cb = ps2gs::compatBlend(b, static_cast<int>(s.bc), s.fix, writeMask);
+                c.blendCPremul[2] = cb.alphaIsFactor ? 1 : 0;
+                if (cb.constant)
+                {
+                    const float k[4] = {cb.constantValue, cb.constantValue, cb.constantValue, cb.constantValue};
+                    m_dev.setBlendConstant(k);
+                }
+                submit(drawPipeline(cb.blend, cb.mask, depthOn, s.ztst, depthWrite, s.mode, drawSampleMode(c)));
+                ++(cb.constant ? m_compatCounts.constant : m_compatCounts.srcAlpha);
+                // PS2X_HW_COMPAT_ALPHA=0: no alpha draws - a measurement of their cost only (the alpha is then wrong)
+                static const bool alphaDraws = [] {
+                    const char *e = std::getenv("PS2X_HW_COMPAT_ALPHA");
+                    return !(e && *e == '0');
+                }();
+                if (cb.alphaPass && alphaDraws)
+                {
+                    c.blendCPremul[2] = 0;
+                    const uint32_t ztst = ps2gs::alphaPassZtst(s.ztst, depthWrite);
+                    submit(drawPipeline(GsBlend{}, 0x8u, depthOn, ztst, false, s.mode, drawSampleMode(c)));
+                    ++m_compatCounts.alphaPasses;
+                    // GREATER with depth writes: the one case where the alpha draw can write alpha the colour draw did
+                    // not (equal depth already there; gs_blend.h alphaPassZtst) - counted, to see if it matters in play
+                    if (depthOn && depthWrite && s.ztst == 3u)
+                        ++m_compatCounts.greaterWrites;
+                }
+                reportCompatCounts();
+            };
             if (s.ate && s.atst != 1u && s.afail != 0u)
             {
                 // AFAIL other than KEEP: draw the passing pixels normally, the failing ones with the AFAIL mask
-                submit(drawPipeline(b, mask, depthOn, s.ztst, zwrite, s.mode, drawSampleMode(c)));
+                drawWith(mask, zwrite);
                 c.atstArefAfailRt[2] = 1;
                 if (s.afail == 1u) zwrite = false;                      // FB_ONLY
                 else if (s.afail == 2u) mask = 0;                       // ZB_ONLY
@@ -2654,7 +2756,37 @@ namespace
             {
                 c.linearIipFgeAte[3] = 0; // no alpha test (ATST ALWAYS)
             }
-            submit(drawPipeline(b, mask, depthOn, s.ztst, zwrite, s.mode, drawSampleMode(c)));
+            drawWith(mask, zwrite);
+            c.blendCPremul[2] = 0;
+        }
+
+        // [gta-recomp] The compat profile's blends (drawWith), every 10 s while they come: how often the blend constant,
+        // SrcAlpha and the extra alpha draw are used (docs/ANDROID.md "Compat profile")
+        struct CompatCounts
+        {
+            uint64_t constant = 0, srcAlpha = 0, alphaPasses = 0, greaterWrites = 0;
+        } m_compatCounts, m_compatReported;
+        std::chrono::steady_clock::time_point m_compatReportAt{};
+
+        void reportCompatCounts()
+        {
+            // the clock every 256th compat draw only: a read is a system call on some phones (~2 us)
+            if (((m_compatCounts.constant + m_compatCounts.srcAlpha) & 255u) != 0)
+                return;
+            const auto now = ps2x::hostNow();
+            if (m_compatReportAt == std::chrono::steady_clock::time_point{})
+                m_compatReportAt = now; // the first line 10 s after the first such draw
+            if (now - m_compatReportAt < std::chrono::seconds(10))
+                return;
+            m_compatReportAt = now;
+            const CompatCounts &n = m_compatCounts, &o = m_compatReported;
+            std::fprintf(stderr, "[gs-hw] compat blends in 10 s: %llu with the blend constant, %llu with SrcAlpha, %llu alpha draws "
+                                 "(%llu of them after GREATER with depth writes)\n",
+                         static_cast<unsigned long long>(n.constant - o.constant),
+                         static_cast<unsigned long long>(n.srcAlpha - o.srcAlpha),
+                         static_cast<unsigned long long>(n.alphaPasses - o.alphaPasses),
+                         static_cast<unsigned long long>(n.greaterWrites - o.greaterWrites));
+            m_compatReported = m_compatCounts;
         }
 
         // a draw that samples its own target reads a copy (D3D cannot sample a bound render target)
@@ -2682,6 +2814,8 @@ namespace
         uint32_t m_msaa = 1, m_anisotropy = 0;           // [gta-recomp] GSHwOptions
         std::unique_ptr<rhi::Sampler> m_anisoSampler[2][2]; // [gta-recomp] [U repeat][V repeat]
         std::unique_ptr<rhi::Sampler> m_gatherSampler[2][2]; // [gta-recomp] nearest, [U repeat][V repeat]: gs_draw.hlsl mode 3
+        std::unique_ptr<rhi::Sampler> m_postSampler[2][2];   // [gta-recomp] bilinear, [U repeat][V repeat]: the post effects (m_postHw)
+        bool m_postHw = false;                                 // [gta-recomp] ps2gs::postHwSampling for this device
         std::unique_ptr<rhi::Pipeline> m_blit, m_fillColor, m_fillDepth;
         std::unordered_map<uint32_t, std::unique_ptr<rhi::Pipeline>> m_drawPipelines;
         std::unordered_map<uint32_t, Rt> m_rts;

@@ -4,7 +4,7 @@
 #   Vulkan: SPIR-V from glslang (tools/hlsl_spirv.py) -> shaders/spirv/<header>, array <name>_spv
 #   Metal: MSL text from glslang + SPIRV-Cross (tools/hlsl_msl.py) -> shaders/msl/<header>, array <name>_msl
 set(VCS_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-file(MAKE_DIRECTORY "${VCS_SHADER_OUT}/dxbc" "${VCS_SHADER_OUT}/spirv" "${VCS_SHADER_OUT}/msl")
+file(MAKE_DIRECTORY "${VCS_SHADER_OUT}/dxbc" "${VCS_SHADER_OUT}/spirv" "${VCS_SHADER_OUT}/spirv_compat" "${VCS_SHADER_OUT}/msl")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # D3D11: Windows' own d3dcompiler_47.dll through tools/hlsl_dxbc.py, the same DXBC as the SDK's fxc (checked
@@ -73,6 +73,21 @@ function(vcs_shader source entry profile name header)
             COMMENT "glslang ${source} ${entry}"
             VERBATIM)
         list(APPEND VCS_SHADER_HEADERS "${out}")
+        # The compat profile's copy (docs/ANDROID.md "Compat profile": Vulkan 1.1 GPUs - SPIR-V 1.3, no clip distances,
+        # no demote): shaders/spirv_compat/<header>, array <name>Compat_spv. Not the dual-source pixel shaders: compat
+        # never blends with a second output (runtime/gs/gs_blend.h compatBlend).
+        if(NOT "DUAL_SOURCE=1" IN_LIST ARGN)
+            set(out "${VCS_SHADER_OUT}/spirv_compat/${header}")
+            add_custom_command(
+                OUTPUT "${out}"
+                COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/hlsl_spirv.py" --glslang "${VCS_GLSLANG}"
+                        --target-env vulkan1.1 --stage ${stage} --entry ${entry} --name ${name}Compat_spv --out "${out}"
+                        ${defines} -D VCS_COMPAT=1 "${src}"
+                DEPENDS "${src}" "${CMAKE_SOURCE_DIR}/tools/hlsl_spirv.py"
+                COMMENT "glslang ${source} ${entry} (compat)"
+                VERBATIM)
+            list(APPEND VCS_SHADER_HEADERS "${out}")
+        endif()
     endif()
     if(VCS_RHI_METAL)
         set(out "${VCS_SHADER_OUT}/msl/${header}")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The shader compilers of the macOS build: glslang (HLSL -> SPIR-V) and SPIRV-Cross (SPIR-V -> MSL), built once from
+"""The shader compilers of the macOS build (and of the Android build on any PC: its SPIR-V): glslang (HLSL -> SPIR-V) and SPIRV-Cross (SPIR-V -> MSL), built once from
 the pinned sources in tools/shader_tools/CMakeLists.txt into build/build-tools/shader-tools (about a minute) - nothing
 to install (DECISIONS.md 2026-11-12). tools/toolchain.py calls ensure() before configuring the game or the launcher on
 macOS and passes the two programs to CMake (VCS_GLSLANG, VCS_SPIRV_CROSS).
@@ -68,6 +68,10 @@ def ensure(env, rebuild=False):
            "-DCMAKE_MAKE_PROGRAM=" + tools["ninja"].replace(os.sep, "/")]
     if tc.IS_MACOS:
         cmd += tc.macos_compiler_defines()
+    elif tc.IS_WINDOWS:
+        # the Android build's SPIR-V shaders (docs/ANDROID.md "Vulkan on a phone"): llvm-mingw's clang, as the game's
+        # own build
+        cmd += tc.compiler_defines(env)
     cmd += tc.deps_defines()
     log = os.path.join(OUT, "configure.log")
     if tc.run_with_progress(cmd, log, "[shader-tools] configure", env=env) != 0:

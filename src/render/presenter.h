@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace rhi
@@ -33,6 +34,9 @@ namespace present
 
     // On the platform layer's window (platform::init first).
     bool init(int width, int height);
+    // Why the renderer did not start (the RHI's text, for example "the Vulkan loader is older than 1.3"); empty when
+    // init succeeded or failed elsewhere. Android shows it to the player before the game closes.
+    const std::string &deviceError();
     void shutdown();
     rhi::Device *device();
 

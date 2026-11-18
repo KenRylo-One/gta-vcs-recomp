@@ -106,6 +106,10 @@ def main():
         cmd = [a.glslang, "-D", "-V", "--target-env", a.target_env, "--shift-texture-binding", "16",
                "--shift-sampler-binding", "32"]
         cmd += ["-DVCS_SPIRV=1"] + ["-D" + d for d in a.defines]
+        if a.stage == "vert":
+            # the point size is the vertex stage's alone: as a pixel shader input no stage writes, the Adreno 750's
+            # compiler refused to link (docs/ANDROID.md "Vulkan on a phone"; desktop drivers let it pass)
+            cmd += ["-DVCS_SPIRV_VERTEX=1"]
         # the entry point is called "main" in every module (the device needs no name per shader)
         cmd += ["-S", a.stage, "-e", "main", "--source-entrypoint", a.entry, "-o", spv, a.source]
         result = subprocess.run(cmd, capture_output=True, text=True)

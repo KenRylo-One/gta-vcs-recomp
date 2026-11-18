@@ -27,7 +27,8 @@ cbuffer Draw : register(b0)
     float4 rtOrigin;       // xy: texture origin inside the render target (PS2 pixels); z: pixel-centre offset (0.5: the
                            // GS samples pixel X at X, D3D at X + 0.5 - geometry moves by z to sample where the GS does);
                            // w: render-target texel scale y
-    int4 blendCPremul;     // C (0 As, 1 Ad, 2 FIX), premultiply (0 none, 1 rgb *= C, 2 rgb *= 1 + C)
+    int4 blendCPremul;     // C (0 As, 1 Ad, 2 FIX), premultiply (0 none, 1 rgb *= C, 2 rgb *= 1 + C); z (VCS_COMPAT): 1
+                           // the alpha output is the blend factor min(C, 1)
     float4 fogColor;       // rgb 0..255
     float4 filterSize;     // a filtered read (atstArefAfailRt.w == 3, sampleRtFiltered): xy the footprint of one target
                            // PS2 pixel in source texels (the tent's half-width), zw the source's size in texels (clamp)
@@ -42,8 +43,10 @@ struct VSIn
     float fog : TEXCOORD1;  // 0..1 (1 = no fog)
 };
 
-// The point size output: Vulkan's, and Metal's vertex stage only (tools/hlsl_msl.py)
-#if VCS_SPIRV && (!VCS_MSL || VCS_MSL_VERTEX)
+// The point size output: the vertex stage's only, Vulkan's (tools/hlsl_spirv.py: VCS_SPIRV_VERTEX) and Metal's
+// (tools/hlsl_msl.py: VCS_MSL_VERTEX). In the pixel shader it would be an input no stage writes: Metal's pipeline and
+// the Adreno 750's linker refuse that ("input i.psize_v_loc5 not declared in output from previous stage")
+#if VCS_SPIRV && (VCS_SPIRV_VERTEX || VCS_MSL_VERTEX)
 #define VCS_POINT_SIZE 1
 #else
 #define VCS_POINT_SIZE 0
@@ -57,7 +60,13 @@ struct VSOut
     nointerpolation float4 colFlat : COLOR1; // the recorder gives flat primitives one colour on every vertex
     noperspective float fog : TEXCOORD1;
     noperspective float depth : TEXCOORD2;
+#if VCS_COMPAT
+    // The Vulkan compat profile (docs/ANDROID.md "Compat profile": no shaderClipDistance on the older phone GPUs): the
+    // planes as a varying - perspective-correct, as clip distances are interpolated - and ps_main discards below 0
+    float2 clip : TEXCOORD3;
+#else
     float2 clip : SV_ClipDistance0; // native draws: the PS2 clip test's near / far planes
+#endif
 #if VCS_POINT_SIZE
     // Vulkan and Metal points need one (D3D11's are always 1 pixel). Metal: the vertex stage's output only - a pixel
     // shader input the vertex shader doesn't write ([[point_size]] is not a varying) fails the pipeline
@@ -415,12 +424,22 @@ PSOut ps_main(VSOut i)
     }
     if (atstArefAfailRt.z == 0 && !passed) discard;
     if (atstArefAfailRt.z == 1 && passed) discard;
+#if VCS_COMPAT
+    // the clip distances' test (after every texture read: a plain discard there, no demote, changes no derivative)
+    if (min(i.clip.x, i.clip.y) < 0.0) discard;
+#endif
     const int bc = blendCPremul.x;
     const float cf = (bc == 0) ? c.a / 128.0 : ((bc == 2) ? targetRtFix.w / 128.0 : 1.0);
     float3 rgb = c.rgb;
     if (blendCPremul.y == 1) rgb *= cf;
     else if (blendCPremul.y == 2) rgb *= (1.0 + cf);
     o.color = float4(rgb / 255.0, c.a / 255.0);
+#if VCS_COMPAT
+    // no dual-source blending (runtime/gs/gs_blend.h compatBlend): the blend factor min(C, 1) as the alpha, read by
+    // SrcAlpha; that draw leaves the target's alpha alone
+    if (blendCPremul.z == 1)
+        o.color.a = min(cf, 1.0);
+#endif
     if (g_gatherMismatch)
         o.color = float4(1.0, 0.0, 1.0, 1.0);
 #if DUAL_SOURCE

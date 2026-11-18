@@ -26,6 +26,7 @@ namespace present
         };
 
         std::unique_ptr<rhi::Device> g_device;
+        std::string g_deviceError; // deviceError()
         std::unique_ptr<rhi::Pipeline> g_pipeline;
         std::unique_ptr<rhi::Buffer> g_params;
         std::unique_ptr<rhi::Sampler> g_nearest, g_linear;
@@ -34,6 +35,18 @@ namespace present
         std::vector<uint8_t> g_captureRgba;
         // Dear ImGui: the backend's own renderer (D3D11) or render::UiRenderer through the RHI (Vulkan)
         std::unique_ptr<render::UiRenderer> g_ui;
+
+        // the window surface handshake (platform::windowSurfaceRequests): the last request seen, the one to answer
+        uint32_t g_seenSurfaceRequests = 0, g_releasePending = 0;
+
+        void answerSurfaceRelease()
+        {
+            if (g_releasePending && !g_device->windowSurfaceHeld())
+            {
+                platform::windowSurfaceReleased(g_releasePending);
+                g_releasePending = 0;
+            }
+        }
 
         void uiRender(ImDrawData *data)
         {
@@ -99,6 +112,8 @@ namespace present
 
     bool backendNeedsVulkanWindow() { return chooseBackend() == rhi::Backend::Vulkan; }
 
+    const std::string &deviceError() { return g_deviceError; }
+
     bool init(int width, int height)
     {
         rhi::DeviceDesc desc;
@@ -122,11 +137,13 @@ namespace present
         if (!g_device)
         {
             std::fprintf(stderr, "[present] %s: %s\n", rhi::backendName(desc.backend), error.c_str());
+            g_deviceError = error.empty() ? std::string("unknown error") : error;
             return false;
         }
+        g_deviceError.clear();
         std::fprintf(stderr, "[present] %s on %s\n", rhi::backendName(g_device->backend()), g_device->adapterName().c_str());
 
-        const render::GsShaders &shaders = render::gsShaders(g_device->backend());
+        const render::GsShaders &shaders = render::gsShaders(*g_device);
         rhi::PipelineDesc pd;
         pd.vertex = shaders.presentVS;
         pd.pixel = shaders.presentPS;
@@ -197,6 +214,23 @@ namespace present
 
     void beginFrame()
     {
+        // after a stay in the background (the events are pumped before this, on this thread): the window's surface is
+        // gone, the device makes a new one before its first acquire (rhi::Device::windowSurfaceLost)
+        static uint32_t seenBackgrounds = 0;
+        if (const uint32_t n = platform::appBackgroundCount(); n != seenBackgrounds)
+        {
+            seenBackgrounds = n;
+            g_device->windowSurfaceLost();
+        }
+        // Android takes the surface away (VCSActivity waits in surfaceDestroyed): the device lets go at this frame's
+        // acquire, the answer at its end (present) - or here, when nothing held it
+        if (const uint32_t n = platform::windowSurfaceRequests(); n != g_seenSurfaceRequests)
+        {
+            g_seenSurfaceRequests = n;
+            g_device->windowSurfaceLost();
+            g_releasePending = n;
+        }
+        answerSurfaceRelease();
         if (!g_ui)
             g_device->uiNewFrame();
     }
@@ -241,6 +275,7 @@ namespace present
         pass.clearColor = true;
         pass.name = "window";
         g_device->beginPass(pass);
+        answerSurfaceRelease(); // the backbuffer's acquire let go of the window: answer now, not at the frame's end
         drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect);
         uiRender(ImGui::GetDrawData());
         g_device->endPass();
@@ -250,7 +285,11 @@ namespace present
 
     void setPresentMode(int mode) { g_presentMode = static_cast<rhi::Device::PresentMode>(mode); }
 
-    void present() { g_device->present(g_presentMode); }
+    void present()
+    {
+        g_device->present(g_presentMode);
+        answerSurfaceRelease();
+    }
 
     void setFrameInputTime(int64_t steadyNs) { g_device->setFrameInputTime(steadyNs); }
 
