@@ -30,6 +30,7 @@ import toolchain as tc  # noqa: E402
 # backend's, off on Windows). The launcher downloads nothing.
 CMAKE_FILES = [
     "src/platform/CMakeLists.txt",
+    "src/disc/CMakeLists.txt",  # libchdr: .chd discs (docs/DISC.md)
     "third_party/PS2Recomp/ps2xRecomp/CMakeLists.txt",
 ]
 # ... and on Linux the Vulkan backend's too (src/rhi: Vulkan-Headers, volk, VMA)
