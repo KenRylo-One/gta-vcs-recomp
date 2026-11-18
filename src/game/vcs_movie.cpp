@@ -25,11 +25,15 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <memory>
 #include <vector>
 #include "runtime/ps2_host_std.h"
 
-#if __has_include(<libavcodec/avcodec.h>)
-#define VCS_MOVIES 1
+// The video decoder: FFmpeg where the build has it (PC, Mac); on Android libmpeg2, built into the game (src/mpeg2;
+// docs/ANDROID.md "Speed and memory" - no FFmpeg build for the NDK, and Android's MediaCodec has no MPEG-2 decoder on
+// Samsung's phones)
+#if __has_include(<libavcodec/avcodec.h>) && !defined(__ANDROID__)
+#define VCS_MOVIES_FFMPEG 1
 extern "C"
 {
 #include <libavcodec/avcodec.h>
@@ -37,8 +41,18 @@ extern "C"
 #include <libswscale/swscale.h>
 }
 #else
-#define VCS_MOVIES 0
+#define VCS_MOVIES_FFMPEG 0
 #endif
+#if defined(__ANDROID__)
+#define VCS_MOVIES_LIBMPEG2 1
+#include "mpeg2/mpeg2_decoder.h"
+#include "mpeg2/mpeg2_feed.h"
+
+#include "game/vcs_mpeg_es.h"
+#else
+#define VCS_MOVIES_LIBMPEG2 0
+#endif
+#define VCS_MOVIES (VCS_MOVIES_FFMPEG || VCS_MOVIES_LIBMPEG2)
 
 namespace vcs
 {
@@ -178,6 +192,170 @@ namespace vcs
         }
 
 #if VCS_MOVIES
+        // The movie's pictures in display order as RGBA (rows top-down).
+        class VideoDecoder
+        {
+        public:
+            virtual ~VideoDecoder() = default;
+            // The next picture; `convert` false: decoded but not converted (a picture that will be dropped). False at the
+            // stream's end or on an error.
+            virtual bool next(bool convert, std::vector<uint8_t> &rgba, int &width, int &height) = 0;
+            virtual double frameRate() const = 0; // 0 until the stream says
+        };
+
+#if VCS_MOVIES_FFMPEG
+        class FfmpegDecoder final : public VideoDecoder
+        {
+        public:
+            explicit FfmpegDecoder(const std::vector<uint8_t> &es) : m_es(es) {}
+            ~FfmpegDecoder() override
+            {
+                sws_freeContext(m_scaler);
+                av_frame_free(&m_frame);
+                av_packet_free(&m_packet);
+                if (m_parser)
+                    av_parser_close(m_parser);
+                avcodec_free_context(&m_decoder);
+            }
+
+            bool open()
+            {
+                const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
+                m_decoder = codec ? avcodec_alloc_context3(codec) : nullptr;
+                m_parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
+                if (!m_decoder || !m_parser || avcodec_open2(m_decoder, codec, nullptr) < 0)
+                    return false;
+                m_packet = av_packet_alloc();
+                m_frame = av_frame_alloc();
+                return m_packet && m_frame;
+            }
+
+            bool next(bool convert, std::vector<uint8_t> &rgba, int &width, int &height) override
+            {
+                for (;;)
+                {
+                    const int got = avcodec_receive_frame(m_decoder, m_frame);
+                    if (got == AVERROR(EAGAIN))
+                    {
+                        if (m_offset < m_es.size())
+                        {
+                            uint8_t *data = nullptr;
+                            int dataSize = 0;
+                            const int used = av_parser_parse2(m_parser, m_decoder, &data, &dataSize, m_es.data() + m_offset,
+                                                              static_cast<int>(std::min<size_t>(4096u, m_es.size() - m_offset)),
+                                                              AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+                            m_offset += static_cast<size_t>(std::max(used, 0));
+                            if (dataSize > 0)
+                            {
+                                m_packet->data = data;
+                                m_packet->size = dataSize;
+                                avcodec_send_packet(m_decoder, m_packet);
+                            }
+                        }
+                        else if (!m_flushing)
+                        {
+                            avcodec_send_packet(m_decoder, nullptr);
+                            m_flushing = true;
+                        }
+                        else
+                            return false;
+                        continue;
+                    }
+                    if (got < 0)
+                        return false;
+                    width = m_frame->width;
+                    height = m_frame->height;
+                    if (convert)
+                    {
+                        m_scaler = sws_getCachedContext(m_scaler, width, height, static_cast<AVPixelFormat>(m_frame->format), width,
+                                                        height, AV_PIX_FMT_RGBA, SWS_POINT, nullptr, nullptr, nullptr);
+                        rgba.resize(static_cast<size_t>(width) * height * 4u);
+                        uint8_t *planes[1] = {rgba.data()};
+                        const int strides[1] = {width * 4};
+                        sws_scale(m_scaler, m_frame->data, m_frame->linesize, 0, height, planes, strides);
+                    }
+                    return true;
+                }
+            }
+
+            double frameRate() const override
+            {
+                return m_decoder->framerate.num > 0 && m_decoder->framerate.den > 0 ? av_q2d(m_decoder->framerate) : 0.0;
+            }
+
+        private:
+            const std::vector<uint8_t> &m_es;
+            AVCodecContext *m_decoder = nullptr;
+            AVCodecParserContext *m_parser = nullptr;
+            AVPacket *m_packet = nullptr;
+            AVFrame *m_frame = nullptr;
+            SwsContext *m_scaler = nullptr;
+            size_t m_offset = 0;
+            bool m_flushing = false;
+        };
+#endif
+
+#if VCS_MOVIES_LIBMPEG2
+        // libmpeg2 (src/mpeg2): the stream fed as the decoder takes it, the pictures in display order, then the ones it
+        // held back
+        class Libmpeg2Decoder final : public VideoDecoder
+        {
+        public:
+            explicit Libmpeg2Decoder(const std::vector<uint8_t> &es) : m_es(es) {}
+
+            bool open()
+            {
+                vcs::mpeg::readSequence(m_es.data(), m_es.size(), m_seq); // the rate (the size comes from the decoder)
+                m_decoder = vcs::mpeg2::Decoder::create();
+                return m_decoder != nullptr;
+            }
+
+            bool next(bool convert, std::vector<uint8_t> &rgba, int &width, int &height) override
+            {
+                vcs::mpeg2::Picture p;
+                const size_t at = m_feed.offset;
+                const bool got = vcs::mpeg2::nextPicture(*m_decoder, m_es.data(), m_es.size(), m_feed, p);
+                if (m_feed.endedEarly && !m_reportedEnd)
+                {
+                    m_reportedEnd = true;
+                    std::fprintf(stderr, "[movie] libmpeg2 takes nothing of this stream: ended at byte %zu of %zu\n", at,
+                                 m_es.size());
+                }
+                if (!got)
+                    return false;
+                width = static_cast<int>(p.width);
+                height = static_cast<int>(p.height);
+                if (convert)
+                {
+                    rgba.resize(static_cast<size_t>(width) * height * 4u);
+                    vcs::mpeg::i420ToRgba(p.y, p.yStride, p.u, p.v, p.uvStride, 1, p.width, p.height, rgba.data());
+                }
+                return true;
+            }
+
+            double frameRate() const override { return m_seq.frameRate; }
+
+        private:
+            const std::vector<uint8_t> &m_es;
+            vcs::mpeg::Sequence m_seq;
+            std::unique_ptr<vcs::mpeg2::Decoder> m_decoder;
+            vcs::mpeg2::Feed m_feed; // the feed loop (mpeg2/mpeg2_feed.h; VCS_SELFTEST checks it)
+            bool m_reportedEnd = false;
+        };
+#endif
+
+        std::unique_ptr<VideoDecoder> makeDecoder(const std::vector<uint8_t> &es)
+        {
+#if VCS_MOVIES_FFMPEG
+            auto d = std::make_unique<FfmpegDecoder>(es);
+#else
+            auto d = std::make_unique<Libmpeg2Decoder>(es);
+#endif
+            if (!d->open())
+                return nullptr;
+            return d;
+        }
+
         // Plays one movie; false if it could not be read or decoded (then the game goes on as if it was skipped).
         bool play(const std::string &path, uint32_t skipAfterFrames, PS2Runtime *runtime)
         {
@@ -198,20 +376,11 @@ namespace vcs
             std::vector<uint8_t>().swap(file);
             const std::vector<int16_t> sound = soundFrames(pss.sound);
 
-            const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
-            AVCodecContext *decoder = codec ? avcodec_alloc_context3(codec) : nullptr;
-            AVCodecParserContext *parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
-            if (!decoder || !parser || avcodec_open2(decoder, codec, nullptr) < 0)
-            {
-                avcodec_free_context(&decoder);
-                if (parser)
-                    av_parser_close(parser);
+            const std::unique_ptr<VideoDecoder> video = makeDecoder(pss.video);
+            if (!video)
                 return false;
-            }
-            AVPacket *packet = av_packet_alloc();
-            AVFrame *frame = av_frame_alloc();
-            SwsContext *scaler = nullptr;
             std::vector<uint8_t> rgba;
+            int width = 0, height = 0;
 
             // the sound starts the clock (or the host clock without audio output)
             const bool audio = ps2AudioMovieActive() && !sound.empty();
@@ -249,60 +418,23 @@ namespace vcs
             double frameRate = 30000.0 / 1001.0; // the stream's own rate once the decoder knows it
             uint64_t shown = 0, decoded = 0, dropped = 0;
             bool skipHeld = skipPressed(), skipped = false;
-            size_t offset = 0;
-            bool flushing = false, done = false;
             const double started = nowSeconds();
-            while (!done && !runtime->isStopRequested())
+            while (!runtime->isStopRequested())
             {
-                // next decoded picture
-                int got = avcodec_receive_frame(decoder, frame);
-                if (got == AVERROR(EAGAIN))
-                {
-                    if (offset < pss.video.size())
-                    {
-                        uint8_t *data = nullptr;
-                        int dataSize = 0;
-                        const int used = av_parser_parse2(parser, decoder, &data, &dataSize, pss.video.data() + offset,
-                                                          static_cast<int>(std::min<size_t>(4096u, pss.video.size() - offset)),
-                                                          AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-                        offset += static_cast<size_t>(std::max(used, 0));
-                        if (dataSize > 0)
-                        {
-                            packet->data = data;
-                            packet->size = dataSize;
-                            avcodec_send_packet(decoder, packet);
-                        }
-                    }
-                    else if (!flushing)
-                    {
-                        avcodec_send_packet(decoder, nullptr);
-                        flushing = true;
-                    }
-                    else
-                        done = true;
-                    continue;
-                }
-                if (got < 0)
-                {
-                    done = true;
-                    continue;
-                }
-                if (decoder->framerate.num > 0 && decoder->framerate.den > 0)
-                    frameRate = av_q2d(decoder->framerate);
+                // the next picture's moment; late by more than a frame: decoded but dropped, not converted (keeps the
+                // pictures with the sound)
                 const double due = pss.videoStart + decoded / frameRate;
+                const bool late = clock() > due + 1.0 / frameRate;
+                if (!video->next(!late, rgba, width, height))
+                    break;
+                if (video->frameRate() > 0.0)
+                    frameRate = video->frameRate();
                 ++decoded;
-                // late by more than a frame: drop it (keeps the pictures with the sound)
-                if (clock() > due + 1.0 / frameRate)
+                if (late)
                 {
                     ++dropped;
                     continue;
                 }
-                scaler = sws_getCachedContext(scaler, frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-                                              frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_POINT, nullptr, nullptr, nullptr);
-                rgba.resize(static_cast<size_t>(frame->width) * frame->height * 4u);
-                uint8_t *planes[1] = {rgba.data()};
-                const int strides[1] = {frame->width * 4};
-                sws_scale(scaler, frame->data, frame->linesize, 0, frame->height, planes, strides);
                 // wait for the picture's moment, feeding the sound and watching for a skip
                 while (clock() < due && !runtime->isStopRequested())
                 {
@@ -329,7 +461,7 @@ namespace vcs
                 if (skipped)
                     break;
                 // the PS2 showed the 512x448 picture across a 4:3 TV
-                ps2ShowMovieFrame(rgba.data(), frame->width, frame->height, 4.0f / 3.0f);
+                ps2ShowMovieFrame(rgba.data(), width, height, 4.0f / 3.0f);
                 ++shown;
                 pushSound();
             }
@@ -346,11 +478,6 @@ namespace vcs
             std::fprintf(stderr, "[movie] %s: %llu pictures shown, %llu dropped, %.1f s%s%s\n", path.c_str(),
                          static_cast<unsigned long long>(shown), static_cast<unsigned long long>(dropped), nowSeconds() - started,
                          skipped ? ", skipped" : "", audio ? "" : ", no sound output (host clock)");
-            sws_freeContext(scaler);
-            av_frame_free(&frame);
-            av_packet_free(&packet);
-            av_parser_close(parser);
-            avcodec_free_context(&decoder);
             return true;
         }
 #endif
@@ -367,7 +494,7 @@ namespace vcs
                 play(path, skipAfter, runtime);
 #else
             else
-                std::fprintf(stderr, "[movie] %s: built without FFmpeg, skipped\n", path.c_str());
+                std::fprintf(stderr, "[movie] %s: built without a video decoder, skipped\n", path.c_str());
             (void)skipAfter;
             (void)runtime;
 #endif
