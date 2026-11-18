@@ -70,6 +70,11 @@ if(PS2X_IS_ARM_TARGET)
     elseif(PS2X_IS_AARCH64_TARGET AND MSVC)
         # Windows ARM64 - MSVC already uses optimal defaults
         message(STATUS "Windows ARM64 (MSVC) - using default compiler flags")
+    elseif(PS2X_IS_AARCH64_TARGET AND ANDROID)
+        # [gta-recomp] Android (docs/ANDROID.md): the NDK's own Armv8.0-A + NEON, what arm64-v8a promises. Crypto and
+        # CRC are optional in Armv8.0: with them sse2neon would turn _mm_crc32_* / _mm_aes* into instructions some
+        # arm64 CPUs lack
+        message(STATUS "Android ARM64 - the NDK's Armv8.0-A baseline")
     elseif(PS2X_IS_AARCH64_TARGET)
         # Linux ARM64 - add NEON flags
         message(STATUS "Non-Apple ARM64 - adding NEON compiler flags")

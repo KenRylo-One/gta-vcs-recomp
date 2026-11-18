@@ -515,7 +515,9 @@ if(PS2X_IS_ANDROID)
         ${RUNNER_SRC_FILES}
     )
 
-    target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=ANativeActivity_onCreate")
+    # [gta-recomp] SDL3's SDLActivity loads this library (docs/ANDROID.md), not a NativeActivity (raylib's, upstream):
+    # SDL's JNI_OnLoad is in its static library, which nothing references, so keep it; 16 KB pages (Android 15+)
+    target_link_options(ps2EntryRunner PRIVATE "-Wl,--undefined=JNI_OnLoad" "-Wl,-z,max-page-size=16384")
 else()
     add_executable(ps2EntryRunner
         ${RUNNER_SRC_FILES}

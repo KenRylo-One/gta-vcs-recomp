@@ -6,7 +6,8 @@
                                          pin without .git, on Windows the FFmpeg archive; DIR/manifest.json records the
                                          pins and the platform
     python tools/deps.py check [DIR] [--platform P]        is DIR complete and at this source's pins? (exit 0 / 1)
-The platform is this machine's unless given: Linux adds the Vulkan backend's (headers, volk, VMA) and takes FFmpeg from
+The platform is this machine's unless given (android: the APK built on any PC - the Vulkan backend's and libmpeg2, no
+FFmpeg): Linux adds the Vulkan backend's (headers, volk, VMA) and takes FFmpeg from
 the system instead of the prebuilt Windows archive; macOS adds sse2neon and FFmpeg's source release (built by CMake).
 
 With deps/ in the repository root, toolchain.configure points CMake at it (FETCHCONTENT_SOURCE_DIR_<NAME>, the FFmpeg
@@ -29,7 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import toolchain as tc  # noqa: E402
 
 # the CMake files with FetchContent_Declare that a Windows build of the game and the recompiler uses (not ps2xStudio,
-# which is off; not sse2neon, ARM only; not the Vulkan backend's, off on Windows). The launcher downloads nothing.
+# which is off; not sse2neon, ARM only; not the Vulkan backend's, off on Windows). The PC launcher downloads nothing
+# (its Android build, the phone launcher, downloads FreeType: CMAKE_FILES_ANDROID).
 CMAKE_FILES = [
     "src/platform/CMakeLists.txt",
     "src/disc/CMakeLists.txt",  # libchdr: .chd discs (docs/DISC.md)
@@ -41,7 +43,13 @@ CMAKE_FILES_LINUX = CMAKE_FILES + ["src/rhi/CMakeLists.txt"]
 # ... and on macOS sse2neon (Apple Silicon: the SSE code through NEON) and the Metal shaders' compilers (glslang,
 # SPIRV-Cross: tools/shader_tools.py); FFmpeg's source release, built by CMake
 CMAKE_FILES_MACOS = CMAKE_FILES + ["third_party/PS2Recomp/CMakeLists.txt", "tools/shader_tools/CMakeLists.txt"]
-PLATFORMS = ("windows", "linux", "macos")
+# ... and the Android game (tools/android.py: the NDK build on any PC): the Vulkan backend's and libmpeg2 (its movies);
+# no FFmpeg (docs/ANDROID.md "Speed and memory")
+# (sse2neon from PS2Recomp's own list, on every Arm target)
+# ... and the phone launcher's FreeType (launcher/ on Android - an app has no system FreeType)
+CMAKE_FILES_ANDROID = CMAKE_FILES + ["src/rhi/CMakeLists.txt", "src/mpeg2/CMakeLists.txt", "third_party/PS2Recomp/CMakeLists.txt",
+                                     "launcher/CMakeLists.txt"]
+PLATFORMS = ("windows", "linux", "macos", "android")
 
 
 def this_platform():
@@ -49,7 +57,7 @@ def this_platform():
 
 
 def cmake_files(platform):
-    return {"linux": CMAKE_FILES_LINUX, "macos": CMAKE_FILES_MACOS}.get(platform, CMAKE_FILES)
+    return {"linux": CMAKE_FILES_LINUX, "macos": CMAKE_FILES_MACOS, "android": CMAKE_FILES_ANDROID}.get(platform, CMAKE_FILES)
 FFMPEG_CMAKE = "third_party/PS2Recomp/ps2xRuntime/CMakeLists.txt"
 # a release archive instead of the repository where the repository carries far more than the build needs
 ARCHIVES = {

@@ -26,8 +26,15 @@ namespace platform
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__ANDROID__)
+#include <malloc.h> // mallopt (M_PURGE)
+#endif
 #include <mutex>
+#include "platform/surface_handshake.h"
 #include <vector>
+#if defined(__ANDROID__)
+#include <jni.h> // VCSActivity's surface handshake (nativeSurfaceGoing / nativeSurfaceBack)
+#endif
 
 namespace platform
 {
@@ -48,6 +55,55 @@ namespace platform
         std::array<std::atomic<bool>, GAMEPAD_BUTTON_COUNT> g_padButtons{};
         std::array<std::atomic<float>, AXIS_COUNT> g_padAxes{};
         std::atomic<bool> g_padConnected{false};
+        std::atomic<bool> g_appBackground{false}; // appInBackground
+        std::atomic<uint32_t> g_backgroundCount{0}; // appBackgroundCount
+        // the window's surface handshake (windowSurfaceRequests; VCSActivity.VCSSurface)
+        SurfaceHandshake g_surface;
+        platform::TouchTracker g_touches;         // the fingers (the pumping thread: event loop, watch, touches())
+
+        // The app's life (Android; docs/ANDROID.md "Null renderer"). SDL takes the pause from Android's UI thread into
+        // a queue and turns it into these events inside Android_PumpEvents, on our pumping thread; the watch runs as
+        // each one is queued, and right after WILL / DID_ENTER_BACKGROUND that pump blocks until the app is back
+        // (BLOCK_ON_PAUSE). So the watch, not the event loop below, is where the pause is seen - SDL's own advice
+        // (SDL_androidevents.c, Android_OnPause). The renderer does not stop here: it let go of the window's surface
+        // already in VCSActivity's surfaceDestroyed handshake (g_surface), and makes a new one after the return
+        // (appBackgroundCount; docs/ANDROID.md "Speed and memory").
+        std::atomic<LowMemory> g_lowMemory{nullptr}; // onLowMemory (the event watch reads it)
+
+        bool SDLCALL appEventWatch(void *, SDL_Event *e)
+        {
+            switch (e->type)
+            {
+            case SDL_EVENT_WILL_ENTER_BACKGROUND:
+                if (!g_appBackground.exchange(true, std::memory_order_acq_rel))
+                {
+                    g_backgroundCount.fetch_add(1, std::memory_order_acq_rel); // appBackgroundCount (the presenter)
+                    std::fprintf(stderr, "[platform] the app goes to the background\n");
+                }
+                g_touches.clear(); // a finger held into the background must not hold a stick after the return
+                break;
+            case SDL_EVENT_DID_ENTER_FOREGROUND:
+                if (g_appBackground.exchange(false, std::memory_order_acq_rel))
+                    std::fprintf(stderr, "[platform] the app is in front again\n");
+                break;
+            case SDL_EVENT_LOW_MEMORY:
+            {
+                std::fprintf(stderr, "[platform] the system is low on memory\n");
+#if defined(__ANDROID__) && defined(M_PURGE)
+                mallopt(M_PURGE, 0); // the heap's free pages back to the system now (bionic; thread-safe)
+#endif
+                if (const LowMemory cb = g_lowMemory.load(std::memory_order_acquire))
+                    cb();
+                break;
+            }
+            case SDL_EVENT_TERMINATING:
+                std::fprintf(stderr, "[platform] the system ends the app\n");
+                break;
+            default:
+                break;
+            }
+            return true; // the events stay in the queue for the pump
+        }
         std::atomic<int> g_padFamily{0}; // GamepadFamily
         SDL_Gamepad *g_gamepad = nullptr;
 
@@ -78,6 +134,8 @@ namespace platform
         // keyPressed edges seen by input refreshes between frames, reported at the next frame-start pump
         std::array<bool, KEY_COUNT> g_edgesPending{};
         uint64_t g_mouseMovedNs = 0;
+        bool g_touchMouse = false;                   // the last mouse event came from a touch (platform.h touches)
+        uint64_t g_backDownNs = 0;                   // Android's Back went down (held as Escape 100 ms at least)
         bool g_cursorHidden = false;
         constexpr uint64_t kCursorIdleNs = 2000000000ull;
 
@@ -116,7 +174,7 @@ namespace platform
                     {SDL_SCANCODE_SEMICOLON, KEY_SEMICOLON}, {SDL_SCANCODE_EQUALS, KEY_EQUAL},
                     {SDL_SCANCODE_LEFTBRACKET, KEY_LEFT_BRACKET}, {SDL_SCANCODE_BACKSLASH, KEY_BACKSLASH},
                     {SDL_SCANCODE_RIGHTBRACKET, KEY_RIGHT_BRACKET}, {SDL_SCANCODE_GRAVE, KEY_GRAVE},
-                    {SDL_SCANCODE_ESCAPE, KEY_ESCAPE}, {SDL_SCANCODE_RETURN, KEY_ENTER}, {SDL_SCANCODE_TAB, KEY_TAB},
+                    {SDL_SCANCODE_ESCAPE, KEY_ESCAPE}, {SDL_SCANCODE_AC_BACK, KEY_ESCAPE} /* Android's Back */, {SDL_SCANCODE_RETURN, KEY_ENTER}, {SDL_SCANCODE_TAB, KEY_TAB},
                     {SDL_SCANCODE_BACKSPACE, KEY_BACKSPACE}, {SDL_SCANCODE_INSERT, KEY_INSERT}, {SDL_SCANCODE_DELETE, KEY_DELETE},
                     {SDL_SCANCODE_RIGHT, KEY_RIGHT}, {SDL_SCANCODE_LEFT, KEY_LEFT}, {SDL_SCANCODE_DOWN, KEY_DOWN},
                     {SDL_SCANCODE_UP, KEY_UP}, {SDL_SCANCODE_PAGEUP, KEY_PAGE_UP}, {SDL_SCANCODE_PAGEDOWN, KEY_PAGE_DOWN},
@@ -354,6 +412,8 @@ namespace platform
 
     void onPlacementChanged(PlacementChanged callback) { g_placementChanged = callback; }
 
+    void onLowMemory(LowMemory callback) { g_lowMemory.store(callback, std::memory_order_release); }
+
     void setFullscreen(bool on)
     {
         if (on == g_fullscreen)
@@ -373,7 +433,9 @@ namespace platform
 
     bool init(const WindowDesc &desc)
     {
-        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
+            SDL_AddEventWatch(appEventWatch, nullptr);
+        else
         {
             std::fprintf(stderr, "[platform] SDL_Init: %s\n", SDL_GetError());
             return false;
@@ -386,6 +448,13 @@ namespace platform
 #if defined(__APPLE__)
         // macOS: Metal (metalLayer), and the Retina screen's own pixels (the window's size stays in points)
         flags |= SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#endif
+#if defined(__ANDROID__)
+        // landscape either way round: without the hint SDL asks Android for the user's orientation (FULL_USER) for a
+        // resizable window, over the manifest's sensorLandscape - a phone held upright got the game in portrait
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+        // Back as a key (AC_BACK -> Escape: the pause menu, or a menu closed) instead of Android closing the game
+        SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 #endif
         g_window = SDL_CreateWindow(desc.title, desc.width, desc.height, flags);
         if (!g_window)
@@ -498,14 +567,25 @@ namespace platform
         return names;
     }
 
+    size_t touches(TouchPoint *out, size_t max)
+    {
+        return g_touches.take(out, max); // once per frame (vcs::touch::onHostFrame): a lifted finger is delivered once
+    }
+
     bool vulkanCreateSurface(void *instance, uint64_t *surface)
     {
+        // the renderer tries again each frame while Android has no surface (rhi_vulkan): one line per run of failures
+        static std::atomic<uint32_t> failures{0};
+        if (g_surface.away())
+            return false; // Android is taking the window's surface away: none until it gives the window again
         VkSurfaceKHR made{};
         if (!g_window || !SDL_Vulkan_CreateSurface(g_window, static_cast<VkInstance>(instance), nullptr, &made))
         {
-            std::fprintf(stderr, "[platform] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+            if (failures.fetch_add(1, std::memory_order_relaxed) == 0)
+                std::fprintf(stderr, "[platform] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
             return false;
         }
+        failures.store(0, std::memory_order_relaxed);
         *surface = reinterpret_cast<uint64_t>(made);
         return true;
     }
@@ -546,6 +626,9 @@ namespace platform
                 notePlacement();
                 break;
             case SDL_EVENT_MOUSE_MOTION:
+                g_touchMouse = e.motion.which == SDL_TOUCH_MOUSEID; // a touch's mouse: ImGui's only
+                if (g_touchMouse)
+                    break;
                 g_mouseMovedNs = SDL_GetTicksNS();
                 if (g_captured)
                 {
@@ -555,7 +638,33 @@ namespace platform
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                g_mouseMovedNs = SDL_GetTicksNS();
+                g_touchMouse = e.button.which == SDL_TOUCH_MOUSEID;
+                if (!g_touchMouse)
+                    g_mouseMovedNs = SDL_GetTicksNS();
+                break;
+            case SDL_EVENT_FINGER_DOWN:
+            case SDL_EVENT_FINGER_MOTION:
+            case SDL_EVENT_FINGER_UP:
+            case SDL_EVENT_FINGER_CANCELED:
+            {
+                // a mouse (Samsung DeX, USB, Bluetooth) or a pen also comes as a finger on Android: not the touch pad's
+                if (e.tfinger.touchID == SDL_MOUSE_TOUCHID || e.tfinger.touchID == SDL_PEN_TOUCHID)
+                    break;
+                int w = 0, h = 0;
+                if (g_window)
+                    SDL_GetWindowSizeInPixels(g_window, &w, &h);
+                const int64_t id = static_cast<int64_t>(e.tfinger.fingerID);
+                if (e.type == SDL_EVENT_FINGER_DOWN)
+                    g_touches.down(id, e.tfinger.x * w, e.tfinger.y * h);
+                else if (e.type == SDL_EVENT_FINGER_MOTION)
+                    g_touches.move(id, e.tfinger.x * w, e.tfinger.y * h);
+                else
+                    g_touches.up(id);
+                break;
+            }
+            case SDL_EVENT_KEY_DOWN:
+                if (e.key.scancode == SDL_SCANCODE_AC_BACK && !e.key.repeat)
+                    g_backDownNs = SDL_GetTicksNS();
                 break;
             case SDL_EVENT_MOUSE_WHEEL:
             {
@@ -606,6 +715,10 @@ namespace platform
         for (const ScanKey &k : scanKeys())
             if (k.scancode < count && state[k.scancode])
                 now[k.key] = true;
+        // Android's Back is often down and up within one batch of events: held as Escape at least 100 ms from its
+        // press, so the game's state reads see it (as a touch pad tap, game/vcs_touch.h)
+        if (g_backDownNs && SDL_GetTicksNS() - g_backDownNs < 100000000ull)
+            now[KEY_ESCAPE] = true;
         for (int k = 0; k < KEY_COUNT; ++k)
         {
             if (k >= KEY_MOUSE_LEFT && k <= KEY_WHEEL_DOWN)
@@ -615,11 +728,13 @@ namespace platform
             g_keys[k].store(now[k], std::memory_order_relaxed);
         }
         float mouseX = 0.0f, mouseY = 0.0f;
-        const SDL_MouseButtonFlags mouse = SDL_GetMouseState(&mouseX, &mouseY);
+        SDL_MouseButtonFlags mouse = SDL_GetMouseState(&mouseX, &mouseY);
+        if (g_touchMouse) // a touch's mouse: no click, no cursor for the game (the touch pad has the fingers)
+            mouse = 0;
         {
             // the cursor in drawable pixels (SDL reports window coordinates), while it is over our window
             const float density = g_window ? SDL_GetWindowPixelDensity(g_window) : 1.0f;
-            const bool over = g_window && !g_hiddenWindow && !g_captured && SDL_GetMouseFocus() == g_window;
+            const bool over = g_window && !g_hiddenWindow && !g_captured && !g_touchMouse && SDL_GetMouseFocus() == g_window;
             g_mouseX.store(mouseX * (density > 0.0f ? density : 1.0f), std::memory_order_relaxed);
             g_mouseY.store(mouseY * (density > 0.0f ? density : 1.0f), std::memory_order_relaxed);
             g_mouseOver.store(over, std::memory_order_relaxed);
@@ -773,6 +888,13 @@ namespace platform
         if (g_window)
             SDL_GetWindowSizeInPixels(g_window, &width, &height);
     }
+
+    bool appInBackground() { return g_appBackground.load(std::memory_order_acquire); }
+    uint32_t appBackgroundCount() { return g_backgroundCount.load(std::memory_order_acquire); }
+
+    uint32_t windowSurfaceRequests() { return g_surface.requests(); }
+
+    void windowSurfaceReleased(uint32_t request) { g_surface.released(request); }
 
     bool windowFocused()
     {
@@ -969,3 +1091,32 @@ namespace platform
         return std::fclose(f) == 0 && ok;
     }
 }
+
+#if defined(__ANDROID__)
+// VCSActivity.VCSSurface (android/java/.../VCSActivity.java), on Android's UI thread: the window's surface is going -
+// wait until the renderer let go of it (the presenter at its next frame: platform::windowSurfaceReleased), at most 1 s
+// (a renderer blocked elsewhere must not hold Android's UI thread); then SDL releases the window.
+extern "C" JNIEXPORT void JNICALL Java_com_gothamor_vcsrecomp_VCSActivity_nativeSurfaceGoing(JNIEnv *, jclass)
+{
+    using namespace platform;
+    const uint32_t request = g_surface.going();
+    if (g_appBackground.load(std::memory_order_acquire))
+    {
+        // the main thread took the pause already and is blocked in SDL's pump: no frame can answer; the return makes a
+        // new surface (appBackgroundCount)
+        std::fprintf(stderr, "[platform] the window's surface goes after the game paused: not waited for\n");
+        return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool released = g_surface.wait(request, std::chrono::milliseconds(1000));
+    std::fprintf(stderr, "[platform] the window's surface goes: %s after %.0f ms\n",
+                 released ? "the renderer let go of it" : "the renderer did not let go of it",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
+// ... and is there again (after SDL took the new window in surfaceChanged): surfaces can be made again
+extern "C" JNIEXPORT void JNICALL Java_com_gothamor_vcsrecomp_VCSActivity_nativeSurfaceBack(JNIEnv *, jclass)
+{
+    platform::g_surface.back();
+}
+#endif

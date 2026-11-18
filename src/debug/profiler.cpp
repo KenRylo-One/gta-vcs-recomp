@@ -543,7 +543,11 @@ namespace vcs
         void onSample(int, siginfo_t *, void *context)
         {
             const ucontext_t *uc = static_cast<const ucontext_t *>(context);
+#if defined(__aarch64__) // Linux on ARM and Android (docs/ANDROID.md)
+            g_sampledRip.store(static_cast<uintptr_t>(uc->uc_mcontext.pc), std::memory_order_relaxed);
+#else
             g_sampledRip.store(static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]), std::memory_order_relaxed);
+#endif
             g_sampleReady.store(true, std::memory_order_release);
         }
 #endif
@@ -672,8 +676,9 @@ namespace vcs
         bool hostSymbol(uintptr_t addr, std::string *name, uintptr_t *start, uint64_t *size)
         {
             Dl_info info{};
-#if defined(__APPLE__)
-            // Mach-O's dladdr has no symbol size: the caller bounds a generated function by the next one (0 here)
+#if defined(__APPLE__) || defined(__ANDROID__)
+            // Mach-O's dladdr has no symbol size, and bionic has no dladdr1: the caller bounds a generated function by
+            // the next one (0 here)
             if (!dladdr(reinterpret_cast<void *>(addr), &info) || !info.dli_sname)
                 return false;
             const struct

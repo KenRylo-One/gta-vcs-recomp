@@ -7,8 +7,10 @@
 // (the game thread reads the pad).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace platform
 {
@@ -192,6 +194,21 @@ namespace platform
 
     void windowSize(int &width, int &height); // drawable pixels
     bool windowFocused(); // the window has the keyboard focus (main thread; false for a hidden window)
+    // The app is in the background (Android: between WILL_ENTER_BACKGROUND and DID_ENTER_FOREGROUND; never on a PC).
+    // Any thread. Set by an event watch, which SDL runs on the pumping thread as it queues the event, just before that
+    // pump blocks for the pause: so true from the pumpEvents in which the pause arrives (the game thread sees it at its
+    // next frame), not when Android's UI thread pauses the activity.
+    bool appInBackground();
+    // How many times the app went to the background (Android; 0 on a PC). Any thread. The presenter compares it each
+    // frame: a change means the window's surface was destroyed meanwhile (rhi::Device::windowSurfaceLost).
+    uint32_t appBackgroundCount();
+    // Android: the window's surface is going. VCSActivity's surfaceDestroyed waits (at most 1 s) until the renderer let
+    // go of it - its Vulkan swapchain kept the window busy otherwise (a Mali driver: VK_ERROR_NATIVE_WINDOW_IN_USE_KHR after
+    // the return, once a lost device; docs/ANDROID.md "Speed and memory"). windowSurfaceRequests: how many times it was
+    // asked (any thread; the presenter compares it each frame); windowSurfaceReleased(n): the renderer holds nothing of
+    // the window after request n. vulkanCreateSurface refuses from the request until Android gives the window again.
+    uint32_t windowSurfaceRequests();
+    void windowSurfaceReleased(uint32_t request);
 
     // Input (any thread; snapshot from the last pumpEvents).
     bool keyDown(int key);
@@ -200,6 +217,36 @@ namespace platform
     // The cursor in drawable pixels from the window's top-left (windowSize's units); false while it is not over the
     // window, the mouse is captured or the window is hidden.
     bool mousePosition(float &x, float &y);
+    // Touch (main thread): the fingers down now, in drawable pixels, with SDL's finger id (game/vcs_touch.h). The mouse
+    // events SDL makes from touches reach ImGui (the menus) but not mouseDown / mousePosition / the mouse keys - else
+    // every tap on the touch pad would also click the left mouse button (Circle) and the pause menu.
+    struct TouchPoint
+    {
+        int64_t id = 0;
+        float x = 0.0f, y = 0.0f;
+    };
+    size_t touches(TouchPoint *out, size_t max);
+
+    // The fingers between frames, without SDL (touch_tracker.cpp; VCS_SELFTEST checks it): each finger that lands gets
+    // an id of its own (Android reuses its pointer ids at once), and a lifted finger is delivered by exactly one take()
+    // after its lift - a tap that lands and lifts between two frames is still seen once.
+    struct TouchTracker
+    {
+        struct Entry
+        {
+            int64_t source = 0; // SDL's finger id
+            TouchPoint point;   // .id: our own
+            bool lifted = false;
+        };
+        std::vector<Entry> entries;
+        int64_t next = 1;
+        void down(int64_t source, float x, float y);
+        void move(int64_t source, float x, float y);
+        void up(int64_t source);
+        void clear() { entries.clear(); } // the app went to the background: no finger stays held
+        size_t take(TouchPoint *out, size_t max); // the fingers for this frame; lifted ones go after it
+    };
+
     bool gamepadConnected();
     bool gamepadButton(GamepadButton button);
     float gamepadAxis(GamepadAxis axis);
@@ -229,6 +276,13 @@ namespace platform
     const char *keyName(int key);
 
     // Audio output: interleaved 16-bit stereo at `rate`, pulled by `fill` on the audio thread.
+    // The system is short of memory (Android's onTrimMemory, which also comes at every move to the background): called
+    // on the event thread as the event comes (the main loop may be paused); the platform has already given the heap's
+    // free pages back (Android: mallopt M_PURGE). Any thread may be running the game: the callback must only set a
+    // request (docs/ANDROID.md "Speed and memory").
+    using LowMemory = void (*)();
+    void onLowMemory(LowMemory callback);
+
     using AudioFill = void (*)(int16_t *stereo, uint32_t frames);
     bool audioAvailable(); // a playback device exists
     bool audioOpen(uint32_t rate, uint32_t bufferFrames, AudioFill fill);

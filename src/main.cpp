@@ -12,6 +12,7 @@
 #include "runtime/ps2_disc_image.h"
 #include "runtime/ps2_perf.h"
 
+#include "platform/android_host.h"
 #include "debug/crash.h"
 #include "debug/game_info.h"
 #include "debug/profiler.h"
@@ -28,7 +29,9 @@
 #include "game/vcs_movie.h"
 #include "game/vcs_hud.h"
 #include "game/vcs_input.h"
+#include "game/vcs_touch.h"
 #include "game/vcs_prompts.h"
+#include "game/vcs_rsl_world.h"
 #include "game/vcs_volume.h"
 #include "game/vcs_world_detail.h"
 #include "platform/platform.h"
@@ -48,11 +51,14 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cfloat>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#if defined(__ANDROID__)
+#include <unistd.h> // close: the picked disc's fd (openPickedDisc)
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -231,7 +237,11 @@ namespace
 
     fs::path exeDirectory()
     {
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+        // an app has no folder of its own beside its program (/proc/self/exe is the system's app_process): vcs.ini and
+        // the screenshots go to its internal folder
+        return vcs::android::internalDirectory();
+#elif defined(_WIN32)
         wchar_t buffer[MAX_PATH];
         const DWORD n = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
         if (n > 0 && n < MAX_PATH)
@@ -261,7 +271,9 @@ namespace
         // VCS_DATA_DIR: another save / cache folder (scripted test runs start from an empty memory card)
         if (const char *dir = std::getenv("VCS_DATA_DIR"); dir && *dir)
             return fs::path(dir);
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+        return vcs::android::internalDirectory(); // HOME / XDG are not set for an app
+#elif defined(_WIN32)
         if (const char *local = std::getenv("LOCALAPPDATA"))
             return fs::path(local) / "VCSRecomp";
 #elif defined(__APPLE__)
@@ -438,9 +450,10 @@ namespace
         const char *key;
         int value;
     };
-    // Vertical sync's default: On on macOS (the user's choice, 2026-11-13; DECISIONS.md), Off elsewhere. The presets
-    // that set it keep to it. (An Enhanced preset was removed on 2026-11-14, the user's choice; DECISIONS.md.)
-#if defined(__APPLE__)
+    // Vertical sync's default: On on macOS (DECISIONS.md) and Android (frames the
+    // screen never shows cost a phone battery and heat; docs/ANDROID.md "Vulkan on a phone"), Off elsewhere. The
+    // presets that set it keep to it.
+#if defined(__APPLE__) || defined(__ANDROID__)
     constexpr int kVsyncDefault = 1;
 #else
     constexpr int kVsyncDefault = 0;
@@ -836,6 +849,7 @@ namespace
         }
 
         vcs::input::registerSettings(); // the Keyboard & mouse and Gamepad pages (game/vcs_input.h)
+        vcs::touch::registerSettings(); // the Touch page: the on-screen controller (game/vcs_touch.h)
         vcs::prompts::registerSettings(); // the Enhancements page: button prompts by device (game/vcs_prompts.h)
         vcs::world::registerSettings();   // Enhancements > World: density, draw distance (game/vcs_world_detail.h)
         vcs::driveby::registerSettings(); // Enhancements > Combat: drive-by fire rate (game/vcs_driveby.h)
@@ -888,6 +902,9 @@ namespace
         p.maximized = settings::state("window.maximized") == "1";
         if (!p.display.empty() && p.width > 0 && p.height > 0)
             platform::setStartPlacement(p);
+        // the system short of memory (Android's onTrimMemory; docs/ANDROID.md "Speed and memory"): the RSL recordings'
+        // limit drops
+        platform::onLowMemory(&vcs::rslworld::onLowMemory);
         platform::onPlacementChanged([](const platform::WindowPlacement &now) {
             settings::setState({
                 {"window.display", now.display},
@@ -918,33 +935,100 @@ namespace
 
     fs::path locateIso(int argc, char *argv[])
     {
+#if defined(__ANDROID__)
+        // VCS_DISC_PICK=1 (a debug build's test of the disc picker): the picker even with a disc pushed for the tests
+        if (const char *pick = std::getenv("VCS_DISC_PICK"); pick && pick[0] == '1')
+            return {};
+#endif
         if (argc >= 2 && argv[1] && argv[1][0])
             return fs::u8path(argv[1]);
         if (fs::path p = isoFromIni(exeDirectory() / "vcs.ini"); !p.empty())
             return p;
         if (fs::path p = firstIsoIn(exeDirectory()); !p.empty())
             return p;
+#if defined(__ANDROID__)
+        // the app's external folder, where tools/android.py push puts the disc for test runs (docs/ANDROID.md); a
+        // player picks theirs instead (openPickedDisc)
+        if (fs::path p = firstIsoIn(vcs::android::externalDirectory()); !p.empty())
+            return p;
+#endif
         return firstIsoIn(fs::current_path());
     }
+
+    // The disc is the one this port is made for: SLUS_215.90 on it with the known SHA-1 (vcs_disc_id.h). 0, or vcs.exe's
+    // exit code (kExitWrongDisc / kExitDiscUnreadable) with `why` in words a player reads. One check for every way in:
+    // a picked disc before it is kept (openPickedDisc) and the executable staged for the runtime (stageElf);
+    // VCS_DISC_CHECK=1 runs it alone (tools/tests/test_disc_backends.py).
+    int checkGameDisc(const vcs::IsoImage &iso, std::string &why, std::vector<uint8_t> *elfOut = nullptr)
+    {
+        vcs::IsoEntry entry;
+        if (!iso.find(kElfName, entry) || entry.isDirectory)
+        {
+            why = std::string(kElfName) + " is not on it: it is not GTA: Vice City Stories (USA)";
+            return vcs::disc::kExitWrongDisc;
+        }
+        std::vector<uint8_t> elf;
+        if (entry.size > (64u << 20) ||
+            (elf.resize(entry.size), !iso.readBytes(uint64_t(entry.lba) * vcs::IsoImage::kSectorSize, elf.size(), elf.data())))
+        {
+            why = "its game executable cannot be read: the image is damaged";
+            return vcs::disc::kExitDiscUnreadable;
+        }
+        const std::string sha1 = vcs::sha1Hex(elf.data(), elf.size());
+        if (sha1 != kElfSha1)
+        {
+            why = "its game executable is another version or patched (sha1 " + sha1 +
+                  "): an unmodified GTA: Vice City Stories (USA) disc is needed";
+            return vcs::disc::kExitWrongDisc;
+        }
+        if (elfOut)
+            *elfOut = std::move(elf);
+        return 0;
+    }
+
+#if defined(__ANDROID__)
+    // No disc given or pushed: the player's own, picked once through Android's file picker and kept (docs/ANDROID.md
+    // "Disc picker"; VCSActivity.pickDisc). The choice is kept only after checkGameDisc passed (confirmDisc); a file that is no
+    // Vice City Stories disc - the SD card may hold other games - gives a message, then the disc saved before the
+    // launcher's pick when there is one (rejectDisc true), else the list again. False when the player cancels.
+    bool openPickedDisc(vcs::IsoImage &iso, std::string &name)
+    {
+        for (int attempt = 0; attempt < 5; ++attempt)
+        {
+            const int fd = vcs::android::pickDisc(name);
+            if (fd < 0)
+                return false;
+            const bool opened = iso.openFd(fd, name);
+            ::close(fd); // the image keeps its own copy
+            std::string why;
+            if (opened && checkGameDisc(iso, why) == 0)
+            {
+                vcs::android::confirmDisc();
+                return true;
+            }
+            if (!opened)
+                why = iso.error();
+            std::fprintf(stderr, "[disc] %s: %s\n", name.c_str(), why.c_str());
+            iso.close();
+            const bool fellBack = vcs::android::rejectDisc();
+            // an error that names the file already (MappedSource's "cannot map X") is not prefixed again
+            const std::string text = why.find(name) != std::string::npos ? why : name + ": " + why;
+            vcs::android::showMessage(opened ? "Not the right disc" : "The disc cannot be read",
+                                      text + (fellBack ? ".\n\nThe game uses the disc you had before."
+                                                       : ".\n\nPick your Vice City Stories (USA) disc, an .iso or a .chd, "
+                                                         "from the phone's storage or SD card."));
+        }
+        return false;
+    }
+#endif
 
     // Writes the guest ELF from the disc into the cache folder (runtime loads it from a file). 0, or vcs.exe's exit
     // code for the failure (vcs_disc_id.h) with `error` set.
     int stageElf(const vcs::IsoImage &iso, const fs::path &out, std::string &error)
     {
-        vcs::IsoEntry entry;
-        if (!iso.find(kElfName, entry))
-        {
-            error = std::string(kElfName) + " not found: this is not GTA: Vice City Stories (USA)";
-            return vcs::disc::kExitWrongDisc;
-        }
-        std::vector<uint8_t> elf(entry.size);
-        iso.readBytes(uint64_t(entry.lba) * vcs::IsoImage::kSectorSize, elf.size(), elf.data());
-        const std::string sha1 = vcs::sha1Hex(elf.data(), elf.size());
-        if (sha1 != kElfSha1)
-        {
-            error = "unsupported game build (executable sha1 " + sha1 + ")";
-            return vcs::disc::kExitWrongDisc;
-        }
+        std::vector<uint8_t> elf;
+        if (const int code = checkGameDisc(iso, error, &elf))
+            return code;
         std::error_code ec;
         if (fs::exists(out, ec) && fs::file_size(out, ec) == elf.size())
             return 0;
@@ -960,8 +1044,35 @@ namespace
     }
 }
 
+// Every end of main: on a PC the exit code (a return), or with exit=true the process ends at once (std::_Exit: the
+// runtime's threads are still running). On Android always the latter, through exitApp: the log flushed into logcat and
+// the activity ended first (src/platform/android_host.h).
+static int endGame(int code, bool exit = false)
+{
+    std::cout.flush();
+    std::cerr.flush();
+#if defined(__ANDROID__)
+    (void)exit;
+    vcs::android::exitApp(code);
+#else
+    if (exit)
+        std::_Exit(code);
+    return code;
+#endif
+}
+
+#if defined(__ANDROID__)
+// SDLActivity looks up SDL_main in libmain.so and calls it (docs/ANDROID.md): what SDL_main.h does on Android, without
+// SDL's headers here (only the platform layer sees SDL)
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[]);
+#define main SDL_main
+#endif
+
 int main(int argc, char *argv[])
 {
+#if defined(__ANDROID__)
+    vcs::android::redirectStdioToLogcat(); // first: every line after this reaches logcat
+#endif
     vcs::installCrashHandlers();
     try
     {
@@ -978,30 +1089,56 @@ int main(int argc, char *argv[])
         settings::applyAll();
         restoreWindowPlacement();
         const fs::path isoPath = locateIso(argc, argv);
-        if (isoPath.empty())
-        {
-            std::cerr << "No disc image found. Pass your Vice City Stories (USA) .iso as the first argument,\n"
-                         "put iso=<path> in vcs.ini next to vcs.exe, or place the .iso next to vcs.exe."
-                      << std::endl;
-            return vcs::disc::kExitNoDisc;
-        }
-
         vcs::IsoImage iso;
-        if (!iso.open(isoPath))
+        std::string discName; // for the log: the path, or the picked file's name
+#if defined(__ANDROID__)
+        if (isoPath.empty()) // a player's start: the disc they picked (paths.cdImage stays empty: no path to open)
         {
-            std::cerr << "Cannot read disc image " << isoPath.string() << ": " << iso.error() << std::endl;
-            return vcs::disc::kExitDiscUnreadable;
+            if (!openPickedDisc(iso, discName))
+            {
+                std::cerr << "No disc picked: the game needs your GTA: Vice City Stories (USA) disc, an .iso or a .chd."
+                          << std::endl;
+                return endGame(vcs::disc::kExitNoDisc);
+            }
+            discName = "picked: " + discName;
         }
+        else
+#endif
         {
-            const std::u8string name = isoPath.u8string(); // UTF-8 (path::string() can throw outside the code page)
-            std::printf("[disc] %s, %u sectors: %s\n", iso.kind(), iso.totalSectors(),
-                        std::string(name.begin(), name.end()).c_str());
+            if (isoPath.empty())
+            {
+                std::cerr << "No disc image found. Pass your Vice City Stories (USA) .iso as the first argument,\n"
+                             "put iso=<path> in vcs.ini next to vcs.exe, or place the .iso next to vcs.exe."
+                          << std::endl;
+                return endGame(vcs::disc::kExitNoDisc);
+            }
+            if (!iso.open(isoPath))
+            {
+                std::cerr << "Cannot read disc image " << isoPath.string() << ": " << iso.error() << std::endl;
+                return endGame(vcs::disc::kExitDiscUnreadable);
+            }
+            // UTF-8 (path::string() can throw for a name outside the code page)
+            const std::u8string name = isoPath.u8string();
+            discName.assign(name.begin(), name.end());
+            vcs::checkDiscByFd(iso, isoPath); // VCS_SELFTEST: the disc read from an fd as from its path
+        }
+        std::printf("[disc] %s, %u sectors: %s\n", iso.kind(), iso.totalSectors(), discName.c_str());
+        // VCS_DISC_CHECK=1: what a picked disc goes through, on any image given by path - the fd read against the
+        // path, then checkGameDisc. Two "[disc] check" lines; exit 0, or checkGameDisc's code (1 when the fd read differs).
+        if (const char *check = std::getenv("VCS_DISC_CHECK"); check && check[0] == '1' && !isoPath.empty())
+        {
+            const bool same = vcs::compareDiscByFd(iso, isoPath);
+            std::string why;
+            const int code = checkGameDisc(iso, why);
+            std::printf("[disc] check: %s\n", code == 0 ? "the game disc" : why.c_str());
+            std::fflush(stdout);
+            return endGame(code != 0 ? code : same ? 0 : 1);
         }
         if (const char *other = std::getenv("VCS_DISC_COMPARE"); other && *other)
         {
             const int code = compareDiscs(iso, fs::path(other));
             std::fflush(stdout);
-            return code;
+            return endGame(code);
         }
 
         const fs::path data = dataDirectory();
@@ -1010,7 +1147,10 @@ int main(int argc, char *argv[])
         if (const int code = stageElf(iso, elfPath, error))
         {
             std::cerr << error << std::endl;
-            return code;
+#if defined(__ANDROID__)
+            vcs::android::showMessage("The game cannot start", error + "."); // the player sees no log
+#endif
+            return endGame(code);
         }
 
         MappedDisc disc(iso);
@@ -1047,6 +1187,7 @@ int main(int argc, char *argv[])
                                         ui::drawTrainerMenu();
                                         ps2control::setGameInputBlocked(ui::settingsMenuBlocksInput() || ui::trainerMenuBlocksInput());
                                         vcs::input::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuBlocksInput());
+                                        vcs::touch::onHostFrame(ui::settingsMenuOpen() || ui::trainerMenuOpen()); // the touch pad (game/vcs_touch.h)
                                         vcs::volume::onHostFrame();
                                         vcs::prompts::onHostFrame();
                                         drawFrameRateCounter();
@@ -1055,12 +1196,31 @@ int main(int argc, char *argv[])
         if (!runtime.initialize("GTA: Vice City Stories"))
         {
             std::cerr << "Failed to initialize runtime" << std::endl;
-            return vcs::disc::kExitInitFailed;
+#if defined(__ANDROID__)
+            // without this the app only vanishes: the player sees no log (the Mali phones' Vulkan 1.1 before the
+            // compat profile, docs/ANDROID.md "Compat profile")
+            if (const std::string &why = present::deviceError(); !why.empty())
+            {
+                // the version sentence only for the version error (rhi_vulkan.cpp: "the Vulkan loader is older than
+                // 1.1", the compat profile's floor - docs/ANDROID.md "Compat profile"); other errors name what is
+                // missing themselves
+                const bool version = why.find("older than 1.1") != std::string::npos;
+                vcs::android::showMessage("The game cannot start on this phone",
+                                          "The graphics driver is not supported (" + why + ")." +
+                                              (version ? "\n\nThe game needs Vulkan 1.1 or newer." : ""));
+            }
+            else
+                vcs::android::showMessage("The game cannot start", "The game could not start its window.");
+#endif
+            return endGame(vcs::disc::kExitInitFailed);
         }
         if (!runtime.loadELF(elfPath.string()))
         {
             std::cerr << "Failed to load " << elfPath.string() << std::endl;
-            return 1;
+#if defined(__ANDROID__)
+            vcs::android::showMessage("The game cannot start", "The game's executable could not be loaded.");
+#endif
+            return endGame(1);
         }
 
         // loadELF points every root at the cache folder; keep saves in our data folder
@@ -1111,7 +1271,7 @@ int main(int argc, char *argv[])
 #endif
         std::cout.flush();
         std::cerr.flush();
-        std::_Exit(0);
+        endGame(0, true);
     }
     catch (const std::exception &e)
     {
@@ -1119,5 +1279,6 @@ int main(int argc, char *argv[])
     }
     std::cout.flush();
     std::cerr.flush();
-    std::_Exit(1);
+    endGame(1, true);
+    return 1;
 }

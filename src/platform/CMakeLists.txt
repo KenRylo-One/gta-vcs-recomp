@@ -50,8 +50,14 @@ FetchContent_MakeAvailable(zlib)
 
 add_library(vcs_platform STATIC
     platform_sdl3.cpp
+    touch_tracker.cpp
     "${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp"
 )
 target_include_directories(vcs_platform PUBLIC "${CMAKE_SOURCE_DIR}/src"
                            PRIVATE "${imgui_SOURCE_DIR}/backends" "${zlib_SOURCE_DIR}" "${zlib_BINARY_DIR}")
 target_link_libraries(vcs_platform PUBLIC imgui PRIVATE SDL3::SDL3-static zlibstatic)
+if(ANDROID)
+    # the app's folders, logcat, the activity's end (docs/ANDROID.md): here, where SDL is seen, not in the game target
+    target_sources(vcs_platform PRIVATE android_host.cpp)
+    target_link_libraries(vcs_platform PRIVATE log android)
+endif()

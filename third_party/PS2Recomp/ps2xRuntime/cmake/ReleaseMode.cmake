@@ -24,8 +24,15 @@ elseif(PS2X_CPU STREQUAL "ARM64")
     # runs through sse2neon (../CMakeLists.txt, USE_SSE2NEON).
     set(_ps2x_arch_msvc "")
     set(_ps2x_arch_clang "-mcpu=apple-m1")
+elseif(PS2X_CPU STREQUAL "ARM64_ANDROID")
+    # [gta-recomp] Android (docs/ANDROID.md): Armv8.0-A, what the arm64-v8a ABI promises. Armv8.2-A (the first choice)
+    # stopped an Exynos 9610 phone (Cortex-A73 / A53, no LSE atomics) with SIGILL at the first atomic, before any
+    # report; the NDK's outline atomics pick LSE at run time where the CPU has it. Tuned (scheduling only)
+    # for the big cores of mid-range phones. tools/android.py sets it; host builds never do.
+    set(_ps2x_arch_msvc "")
+    set(_ps2x_arch_clang "-march=armv8-a;-mtune=cortex-a76")
 else()
-    message(FATAL_ERROR "PS2X_CPU=${PS2X_CPU}: AVX2, AVX, SSE4 or ARM64")
+    message(FATAL_ERROR "PS2X_CPU=${PS2X_CPU}: AVX2, AVX, SSE4, ARM64 or ARM64_ANDROID")
 endif()
 
 function(EnableFastReleaseMode TargetName)
@@ -74,7 +81,9 @@ function(EnableFastReleaseMode TargetName)
     # [gta-recomp] macOS: Apple's clang takes the same flags (it fell into the generic branch below before and lost
     # -ffp-contract=off). arm64 always has FMA, so FP contraction is off in every configuration there, not only Release.
     if((CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang") AND NOT MSVC)
-        if(APPLE)
+        # [gta-recomp] Android (the NDK's clang) as macOS: arm64 always has FMA (contraction off in every configuration);
+        # -fcf-protection is x86 only
+        if(APPLE OR ANDROID)
             target_compile_options(${TargetName} PRIVATE -ffp-contract=off -fno-strict-aliasing
                 $<$<CONFIG:Release>:-O2 -DNDEBUG ${_ps2x_arch_clang} -fno-math-errno -fno-stack-protector>)
         else()
@@ -96,7 +105,8 @@ function(EnableFastReleaseMode TargetName)
             endif()
         elseif(PS2X_LTO STREQUAL "THIN")
             target_compile_options(${TargetName} PRIVATE $<$<CONFIG:Release>:-flto=thin>)
-            if(_type STREQUAL "EXECUTABLE")
+            # [gta-recomp] Android's game is a shared library (libmain.so, loaded by SDLActivity): it links the same way
+            if(_type STREQUAL "EXECUTABLE" OR _type STREQUAL "SHARED_LIBRARY")
                 target_link_options(${TargetName} PRIVATE $<$<CONFIG:Release>:-flto=thin
                                     -Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache
                                     -Wl,--thinlto-cache-policy=cache_size_bytes=1g:prune_after=72h>)

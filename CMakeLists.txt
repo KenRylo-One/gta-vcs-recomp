@@ -10,7 +10,7 @@ set(VCS_GENERATED_DIR "${CMAKE_SOURCE_DIR}/generated/ee" CACHE PATH "Recompiled 
 set(PS2X_LTO "THIN" CACHE STRING "Link-time optimisation for the game: THIN (default, the game to play), OFF (quick dev builds), FULL")
 set(PS2X_PGO "" CACHE STRING "Profile-guided optimisation: empty (off), GEN (instrumented), or a .profdata path (tools/build.py --opt)")
 set(PS2X_CPU "AVX2" CACHE STRING "The CPU the build runs on: AVX2 (Haswell / Zen and newer, the default), AVX (Sandy / Ivy Bridge, Bulldozer) or SSE4 (no AVX); tools/build.py picks it from this PC")
-set_property(CACHE PS2X_CPU PROPERTY STRINGS AVX2 AVX SSE4)
+set_property(CACHE PS2X_CPU PROPERTY STRINGS AVX2 AVX SSE4 ARM64 ARM64_ANDROID)
 option(VCS_BUILD_TOOLS "Build the PS2Recomp recompiler/analyzer" ON)
 
 set(PS2X_BUILD_RECOMP ${VCS_BUILD_TOOLS} CACHE BOOL "" FORCE)
@@ -77,7 +77,7 @@ file(GLOB_RECURSE VCS_SOURCES CONFIGURE_DEPENDS
 list(REMOVE_ITEM VCS_SOURCES "${CMAKE_SOURCE_DIR}/src/main.cpp")
 list(REMOVE_ITEM VCS_SOURCES "${CMAKE_SOURCE_DIR}/src/disc/disc_source.cpp") # the vcs_disc library (src/disc)
 # The platform layer, RHI and renderer are their own libraries (src/*/CMakeLists.txt), linked into the runtime.
-list(FILTER VCS_SOURCES EXCLUDE REGEX "/src/(platform|rhi|render)/")
+list(FILTER VCS_SOURCES EXCLUDE REGEX "/src/(platform|rhi|render|mpeg2)/") # mpeg2: Android's movie decoder library
 # VU1 microprograms compiled to C++ by tools/vu1_recomp.py (from the user's ELF; see game/vcs/vu1_uploads.txt)
 if(EXISTS "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
     list(APPEND VCS_SOURCES "${CMAKE_SOURCE_DIR}/generated/vu1/vu1_compiled.cpp")
@@ -100,6 +100,11 @@ add_subdirectory(third_party/PS2Recomp)
 
 if(VCS_HAVE_GENERATED)
     set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME "vcs")
+    if(ANDROID)
+        # libmain.so: the name SDLActivity loads (android/java VCSActivity.getLibraries), at the top of the tree for
+        # tools/android.py (docs/ANDROID.md)
+        set_target_properties(ps2EntryRunner PROPERTIES OUTPUT_NAME "main" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    endif()
     # The main build tree (build/release) puts vcs.exe, its DLLs and vcs.ini at the top of build/ instead of
     # build/release/third_party/PS2Recomp/ps2xRuntime; other trees (PGO training's build/pgo-gen) keep theirs.
     # VCS_GAME_DIR: the build folder chosen elsewhere (tools/toolchain.py passes it for the main tree; docs/LAUNCHER.md).
@@ -145,6 +150,12 @@ if(VCS_HAVE_GENERATED)
     # library: libchdr's usage requirements must not reach the generated code's compile commands)
     add_subdirectory(src/disc)
     target_link_libraries(ps2EntryRunner PRIVATE vcs_disc)
+    # Android: the movies' MPEG-2 video through libmpeg2 (src/mpeg2: no FFmpeg build for the NDK, and phones need not
+    # have a decoder of their own; docs/ANDROID.md "Speed and memory")
+    if(ANDROID)
+        add_subdirectory(src/mpeg2)
+        target_link_libraries(ps2EntryRunner PRIVATE vcs_mpeg2)
+    endif()
 else()
     message(STATUS "No generated code in ${VCS_GENERATED_DIR}: building tools only. Run python tools/build.py --recompile.")
 endif()
