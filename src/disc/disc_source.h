@@ -39,6 +39,11 @@ namespace vcs
     // Null with `error` set on failure.
     std::unique_ptr<DiscSource> openDiscSource(const std::filesystem::path &path, std::string &error);
 
+    // The same from an open file descriptor (Android: a file picked through the Storage Access Framework, which gives
+    // an fd, not a path - docs/ANDROID.md "Disc picker"). `fd` stays the caller's: the source keeps a duplicate. `name`
+    // is for messages. VCS_SELFTEST checks it reads what the path does.
+    std::unique_ptr<DiscSource> openDiscSource(int fd, const std::string &name, std::string &error);
+
     // Is this file a CHD? (Its first 8 bytes.)
     bool isChdFile(const std::filesystem::path &path);
 }

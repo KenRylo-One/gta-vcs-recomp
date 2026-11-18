@@ -19,6 +19,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <io.h> // _get_osfhandle, _dup, _fdopen: a disc from a file descriptor
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -107,6 +108,49 @@ namespace vcs
                 return true;
             }
 
+            // From a file descriptor the caller keeps (the mapping holds the file by itself; on Windows a duplicate
+            // of its handle)
+            bool openFd(int fd, const std::string &name, std::string &error)
+            {
+#if defined(_WIN32)
+                const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+                if (h == INVALID_HANDLE_VALUE ||
+                    !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &m_file, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                {
+                    m_file = INVALID_HANDLE_VALUE;
+                    error = "cannot open " + name;
+                    return false;
+                }
+                LARGE_INTEGER size{};
+                GetFileSizeEx(m_file, &size);
+                m_mapping = CreateFileMappingW(m_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                const void *view = m_mapping ? MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, 0) : nullptr;
+                if (!view)
+                {
+                    error = "cannot map " + name;
+                    return false;
+                }
+                m_data = static_cast<const uint8_t *>(view);
+                m_size = static_cast<uint64_t>(size.QuadPart);
+#else
+                struct stat st{};
+                if (fstat(fd, &st) != 0)
+                {
+                    error = "cannot read " + name;
+                    return false;
+                }
+                void *view = mmap(nullptr, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+                if (view == MAP_FAILED)
+                {
+                    error = "cannot map " + name;
+                    return false;
+                }
+                m_data = static_cast<const uint8_t *>(view);
+                m_size = static_cast<uint64_t>(st.st_size);
+#endif
+                return true;
+            }
+
             uint64_t size() const override { return m_size / kSectorSize * kSectorSize; }
 
             bool read(uint64_t offset, size_t byteCount, void *dst) const override
@@ -156,6 +200,22 @@ namespace vcs
                                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
 #else
                 file->m_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
+                return file->measure() ? file : nullptr;
+            }
+
+            // a duplicate of the caller's descriptor. On Windows the reads still move the file pointer it shares with
+            // the caller's (pread does not)
+            static std::shared_ptr<SharedFile> fromFd(int fd)
+            {
+                std::shared_ptr<SharedFile> file(new SharedFile);
+#if defined(_WIN32)
+                const HANDLE h = fd >= 0 ? reinterpret_cast<HANDLE>(_get_osfhandle(fd)) : INVALID_HANDLE_VALUE;
+                if (h == INVALID_HANDLE_VALUE ||
+                    !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &file->m_handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                    file->m_handle = INVALID_HANDLE_VALUE;
+#else
+                file->m_fd = fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
 #endif
                 return file->measure() ? file : nullptr;
             }
@@ -687,9 +747,58 @@ namespace vcs
         return mapped;
     }
 
+    static std::unique_ptr<DiscSource> openUntimed(int fd, const std::string &name, std::string &error)
+    {
+#if VCS_DISC_CHD
+        // a .chd: positional reads on a duplicate (the caller's offset need not be 0); an .iso: mapped from `fd` itself
+        if (std::shared_ptr<SharedFile> file = SharedFile::fromFd(fd); file && readsChdMagic(*file))
+        {
+            auto source = std::make_unique<ChdSource>();
+            if (!source->openFile(std::move(file), error))
+                return nullptr;
+            return source;
+        }
+#else
+        // a stream on a duplicate, to refuse a .chd; an .iso is mapped from `fd` itself
+#if defined(_WIN32)
+        const int copy = fd >= 0 ? _dup(fd) : -1;
+        FILE *file = copy >= 0 ? _fdopen(copy, "rb") : nullptr;
+        if (!file && copy >= 0)
+            _close(copy);
+#else
+        const int copy = fd >= 0 ? dup(fd) : -1;
+        FILE *file = copy >= 0 ? fdopen(copy, "rb") : nullptr;
+        if (!file && copy >= 0)
+            ::close(copy);
+#endif
+        if (!file)
+        {
+            error = "cannot open " + name;
+            return nullptr;
+        }
+        // the duplicate shares the caller's file offset, which need not be 0
+        std::rewind(file);
+        const bool chd = readsChdMagic(file);
+        std::fclose(file);
+        if (chd)
+        {
+            error = "a .chd: this program reads .iso images only";
+            return nullptr;
+        }
+#endif
+        auto mapped = std::make_unique<MappedSource>();
+        if (!mapped->openFd(fd, name, error))
+            return nullptr;
+        return mapped;
+    }
+
     std::unique_ptr<DiscSource> openDiscSource(const std::filesystem::path &path, std::string &error)
     {
         return timed(openUntimed(path, error));
     }
 
+    std::unique_ptr<DiscSource> openDiscSource(int fd, const std::string &name, std::string &error)
+    {
+        return timed(openUntimed(fd, name, error));
+    }
 }

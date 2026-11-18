@@ -59,6 +59,12 @@ namespace vcs
         return adopt(openDiscSource(path, m_error));
     }
 
+    bool IsoImage::openFd(int fd, const std::string &name)
+    {
+        close();
+        return adopt(openDiscSource(fd, name, m_error));
+    }
+
     bool IsoImage::adopt(std::unique_ptr<DiscSource> source)
     {
         m_source = std::move(source);

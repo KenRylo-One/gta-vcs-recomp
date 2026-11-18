@@ -37,6 +37,9 @@ namespace vcs
         // Opens the image (.iso, or .chd where this build reads them) and indexes every file. Returns false with
         // error() set on failure.
         bool open(const std::filesystem::path &path);
+        // The same from an open file descriptor (Android: the file the player picked, docs/ANDROID.md "Disc picker");
+        // `fd` stays the caller's (the image keeps its own copy). `name` is for messages.
+        bool openFd(int fd, const std::string &name);
         void close();
         bool isOpen() const { return m_source != nullptr; }
         // "iso", "chd (DVD)", "chd (CD)"
@@ -69,7 +72,7 @@ namespace vcs
 
     private:
         bool indexDirectory(uint32_t lba, uint32_t size, const std::string &prefix, int depth);
-        bool adopt(std::unique_ptr<DiscSource> source); // open: the checks and the index
+        bool adopt(std::unique_ptr<DiscSource> source); // open / openFd: the checks and the index
 
         std::unique_ptr<DiscSource> m_source;
         const uint8_t *m_data = nullptr; // m_source->data(): the mapping, or null
