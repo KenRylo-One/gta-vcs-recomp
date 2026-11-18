@@ -43,6 +43,15 @@ namespace ps2perf
                 std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow().time_since_epoch()).count());
         }
 
+        // [gta-recomp] the phase times' clock: the coarse one where a precise read is expensive (ps2x::fewClockReads; a
+        // game thread can read the clock ~100k times a second for these alone). Phases are microseconds long, the coarse
+        // clock moves in ~4 ms steps: each phase is then 0 or a step, right on average over the many per second.
+        uint64_t phaseNs()
+        {
+            static const bool coarse = ps2x::fewClockReads();
+            return coarse ? ps2x::coarseNowNs() : nowNs();
+        }
+
         struct Sample
         {
             double t = 0.0;          // seconds since the first sample
@@ -578,14 +587,14 @@ namespace ps2perf
         g_gsStageNs.fetch_add(ns, std::memory_order_relaxed);
     }
 
-    PhaseScope::PhaseScope(Phase phase) noexcept : m_parent(t_current), m_start(nowNs()), m_childNs(0), m_phase(phase)
+    PhaseScope::PhaseScope(Phase phase) noexcept : m_parent(t_current), m_start(phaseNs()), m_childNs(0), m_phase(phase)
     {
         t_current = this;
     }
 
     PhaseScope::~PhaseScope()
     {
-        const uint64_t elapsed = nowNs() - m_start;
+        const uint64_t elapsed = phaseNs() - m_start;
         t_current = m_parent;
         g_phaseNs[static_cast<size_t>(m_phase)].fetch_add(elapsed > m_childNs ? elapsed - m_childNs : 0, std::memory_order_relaxed);
         if (m_parent)

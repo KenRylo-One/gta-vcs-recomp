@@ -126,6 +126,19 @@ namespace ps2x
     inline std::chrono::steady_clock::time_point hostNow() noexcept { return std::chrono::steady_clock::now(); }
 #endif
 
+    // [gta-recomp] Is a precise clock read expensive here, so that hot paths read it less often? An Exynos 9610
+    // phone's kernel guards its Cortex-A73 cores against the timer erratum 858921: the vDSO's counter read becomes a system call,
+    // ~2.4 us a read (4.2 on its A53s; ~50-100 ns on other phones), and its game thread spent half its time
+    // there (docs/ANDROID.md "Speed and memory"). Then ps2perf's phase times use the coarse clock and the IOP's
+    // real-time catch-up reads the precise clock only when the coarse one has moved (ps2_iop_native::ClockGate).
+    // Measured once at the start (the cheapest of 8 groups of 32 reads; slow above 400 ns a read);
+    // PS2X_CLOCK_READS=all|few overrides. fewClockReadsFor is the decision alone (VCS_SELFTEST checks it).
+    [[nodiscard]] bool fewClockReadsFor(double readNs, const char *env) noexcept;
+    [[nodiscard]] bool fewClockReads() noexcept;
+    // CLOCK_MONOTONIC_COARSE (the last timer tick, ~4 ms steps; a read ~30 ns there) where there is one, else the
+    // precise clock: nanoseconds on hostNow's time line, for differences only.
+    [[nodiscard]] uint64_t coarseNowNs() noexcept;
+
     template <class Clock, class Duration>
     std::cv_status waitUntil(std::condition_variable &cv, std::unique_lock<std::mutex> &lock,
                              const std::chrono::time_point<Clock, Duration> &deadline)

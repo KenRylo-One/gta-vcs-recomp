@@ -24,6 +24,9 @@
 #include <utility>
 #include <vector>
 #include "runtime/ps2_host_std.h"
+#if !defined(_WIN32)
+#include <unistd.h> // sysconf: the device's memory (recordingBudget)
+#endif
 
 namespace vcs::rslworld
 {
@@ -372,13 +375,27 @@ namespace vcs::rslworld
         uint64_t g_returned = 0;
         std::atomic<size_t> g_snapshotCount{0}, g_flatOkCount{0};                 // the game thread's maps, for the log
 
+        std::atomic<size_t> g_lowMemoryBudget{0}; // onLowMemory's limit (0: none)
+
+        uint64_t physicalMemory()
+        {
+#if defined(_WIN32)
+            return 0; // a PC: unknown - the PC's 256 MB, as before
+#else
+            const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+            return pages > 0 && size > 0 ? uint64_t(pages) * uint64_t(size) : 0;
+#endif
+        }
+
         size_t recordingBudget()
         {
-            static const size_t bytes = [] {
-                const char *e = std::getenv("VCS_RSL_RECORDINGS_MB");
-                return size_t(e && *e ? std::strtoull(e, nullptr, 10) : 256u) << 20;
+            static const size_t base = [] {
+                const size_t b = recordingBudgetFor(physicalMemory(), std::getenv("VCS_RSL_RECORDINGS_MB"));
+                std::fprintf(stderr, "[rsl-world] recordings limit %zu MB\n", b >> 20);
+                return b;
             }();
-            return bytes;
+            const size_t low = g_lowMemoryBudget.load(std::memory_order_relaxed);
+            return low && (!base || low < base) ? low : base;
         }
 
         // a recording's bytes: its ops with their data and meshes, itself and its place in the map - each allocation as
@@ -654,8 +671,12 @@ namespace vcs::rslworld
 
         void report()
         {
+            // before the clock: this runs at every block (a read can cost ~2.4 us on a phone; docs/ANDROID.md "Speed and
+            // memory")
+            if (!g_log)
+                return;
             const auto now = ps2x::hostNow();
-            if (!g_log || now - g_reportAt < std::chrono::seconds(10))
+            if (now - g_reportAt < std::chrono::seconds(10))
                 return;
             g_reportAt = now;
             for (int k = 0; k < KindCount; ++k)
@@ -3143,5 +3164,28 @@ namespace vcs::rslworld
         g_refsCurrent.clear();
         takePooled(g_arenaPool, g_arenaCurrent);
         takePooled(g_itemPool, g_itemsCurrent);
+    }
+
+    size_t recordingBudgetFor(uint64_t physicalBytes, const char *env)
+    {
+        if (env && *env)
+            return size_t(std::strtoull(env, nullptr, 10)) << 20;
+        constexpr uint64_t kSmall = 6ull << 30;
+        return size_t(physicalBytes && physicalBytes < kSmall ? 96u : 256u) << 20;
+    }
+
+    size_t lowMemoryBudgetFor(uint64_t physicalBytes)
+    {
+        constexpr uint64_t kSmall = 6ull << 30;
+        return physicalBytes && physicalBytes < kSmall ? size_t(48) << 20 : 0;
+    }
+
+    void onLowMemory()
+    {
+        static const size_t low = lowMemoryBudgetFor(physicalMemory());
+        if (!low)
+            return; // a device with 6 GB or more keeps its limit
+        if (g_lowMemoryBudget.exchange(low, std::memory_order_relaxed) != low)
+            std::fprintf(stderr, "[rsl-world] the system is low on memory: recordings limit 48 MB from now on\n");
     }
 }

@@ -80,9 +80,39 @@ namespace
 
     int16_t at(size_t frame, int channel) { return g_ring[(frame % kCapacityFrames) * 2u + channel]; }
 
+    // [gta-recomp] catch-up after an output stall (ps2AudioCatchUpSkip): the skip's frames, and a short ramp from the
+    // last sample played to the new position so the jump does not click
+    Ps2AudioCatchUp g_catchUp;
+    uint64_t g_skippedFrames = 0;
+    constexpr int kSkipRamp = 64;
+    int g_ramp = 0;
+    int16_t g_rampFrom[2] = {0, 0};
+
+    // [gta-recomp] the app in the background (ps2AudioAway; g_mutex): the stale queue cleared once per stay, sound made
+    // while away discarded
+    Ps2AudioAway g_away;
+    uint64_t g_awayFrames = 0; // the stale queue cleared at the pause + new sound discarded while away (the stats line)
+
+    Ps2AudioAwayStep awayStep()
+    {
+        const Ps2AudioAwayStep step = ps2AudioAway(g_away, platform::appBackgroundCount(), platform::appInBackground());
+        if (step.clear)
+        {
+            g_awayFrames += g_queued;
+            g_read = g_write;
+            g_queued = 0;
+            g_frac = 0.0;
+            g_primed = false; // re-primed to the target from fresh sound, not counted as an underrun
+            g_ramp = 0;
+            g_catchUp = Ps2AudioCatchUp{};
+        }
+        return step;
+    }
+
     void callback(int16_t *out, uint32_t frames)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        awayStep();
         if (!g_primed && g_queued >= g_target)
             g_primed = true;
         g_target = std::max(kMinTargetFrames, g_target - frames / 1000.0);
@@ -92,6 +122,17 @@ namespace
         g_queuedMs.store(g_queued * 1000.0f / kRate, std::memory_order_relaxed);
         g_minRate = std::min(g_minRate, g_rate);
         g_maxRate = std::max(g_maxRate, g_rate);
+        if (g_primed)
+            if (const uint32_t skip = ps2AudioCatchUpSkip(g_catchUp, static_cast<uint32_t>(g_queued),
+                                                          static_cast<uint32_t>(g_target), frames))
+            {
+                g_read = (g_read + skip) % kCapacityFrames;
+                g_queued -= skip;
+                g_skippedFrames += skip;
+                g_rampFrom[0] = g_last[0];
+                g_rampFrom[1] = g_last[1];
+                g_ramp = kSkipRamp;
+            }
         for (unsigned int i = 0; i < frames; ++i)
         {
             if (!g_primed || g_queued < 2u)
@@ -99,6 +140,7 @@ namespace
                 if (g_primed)
                 {
                     g_primed = false;
+                    g_ramp = 0; // [gta-recomp] a catch-up ramp ends with the underrun (none after the re-prime)
                     ++g_underruns;
                     g_underrunsTotal.fetch_add(1, std::memory_order_relaxed);
                     g_target = std::min(kMaxTargetFrames, g_target + kRate * 0.03);
@@ -115,9 +157,14 @@ namespace
             for (int c = 0; c < 2; ++c)
             {
                 const double a = at(g_read, c), b = at(g_read + 1u, c);
-                g_last[c] = static_cast<int16_t>(a + (b - a) * g_frac);
+                double v = a + (b - a) * g_frac;
+                if (g_ramp > 0) // just after a catch-up skip: from the last sample played to the new position
+                    v += (g_rampFrom[c] - v) * g_ramp / static_cast<double>(kSkipRamp + 1);
+                g_last[c] = static_cast<int16_t>(v);
                 out[i * 2u + c] = g_last[c];
             }
+            if (g_ramp > 0)
+                --g_ramp;
             g_frac += g_rate;
             while (g_frac >= 1.0 && g_queued >= 2u)
             {
@@ -171,14 +218,41 @@ namespace
             return;
         const double secs = std::chrono::duration<double>(now - last).count();
         last = now;
-        std::fprintf(stderr, "[audio] produced %.0f%% of real time; played %llu, underruns %llu (%llu frames), dropped %llu; queued %.0f / target %.0f ms, rate %.4f (%.4f..%.4f)\n",
+        std::fprintf(stderr, "[audio] produced %.0f%% of real time; played %llu, underruns %llu (%llu frames), skipped %llu, discarded away %llu, dropped %llu; queued %.0f / target %.0f ms, rate %.4f (%.4f..%.4f)\n",
                      g_pushedFrames * 100.0 / (secs * kRate), static_cast<unsigned long long>(g_playedFrames),
                      static_cast<unsigned long long>(g_underruns), static_cast<unsigned long long>(g_underrunFrames),
-                     static_cast<unsigned long long>(g_droppedFrames), g_queued * 1000.0 / kRate, g_target * 1000.0 / kRate, g_rate, g_minRate, g_maxRate);
+                     static_cast<unsigned long long>(g_skippedFrames), static_cast<unsigned long long>(g_awayFrames),
+                     static_cast<unsigned long long>(g_droppedFrames), g_queued * 1000.0 / kRate, g_target * 1000.0 / kRate,
+                     g_rate, g_minRate, g_maxRate);
         g_minRate = 2.0;
         g_maxRate = 0.0;
-        g_playedFrames = g_underruns = g_underrunFrames = g_droppedFrames = g_pushedFrames = 0;
+        g_playedFrames = g_underruns = g_underrunFrames = g_droppedFrames = g_pushedFrames = g_skippedFrames = g_awayFrames = 0;
     }
+}
+
+uint32_t ps2AudioCatchUpSkip(Ps2AudioCatchUp &state, uint32_t queued, uint32_t target, uint32_t frames)
+{
+    constexpr uint32_t kOver = kRate / 10u;  // 100 ms over target counts as late
+    constexpr uint32_t kHold = kRate / 2u;   // for 0.5 s: not a burst the resampling takes back by itself
+    if (queued <= target || queued - target <= kOver)
+    {
+        state.overFrames = 0;
+        return 0;
+    }
+    state.overFrames += frames;
+    if (state.overFrames < kHold)
+        return 0;
+    state.overFrames = 0;
+    return queued - target;
+}
+
+Ps2AudioAwayStep ps2AudioAway(Ps2AudioAway &state, uint32_t backgrounds, bool away) // [gta-recomp]
+{
+    Ps2AudioAwayStep step;
+    step.clear = backgrounds != state.seenBackgrounds;
+    state.seenBackgrounds = backgrounds;
+    step.discard = away;
+    return step;
 }
 
 void ps2AudioSetVolume(float master, float movies)
@@ -218,6 +292,11 @@ void ps2AudioPush(const int16_t *stereo, uint32_t frames)
         return;
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pushedFrames += frames;
+    if (awayStep().discard) // [gta-recomp] the output is paused: never heard in time
+    {
+        g_awayFrames += frames; // no stats line while away: it would land before the hold, outside a return's lines
+        return;
+    }
     for (uint32_t i = 0; i < frames; ++i)
     {
         g_ring[g_write * 2u] = stereo[i * 2u];

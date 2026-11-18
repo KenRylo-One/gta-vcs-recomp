@@ -18,6 +18,7 @@
 #include "game/vcs_hle_world.h"
 
 #include <algorithm>
+#include <atomic>
 #if defined(USE_SSE2NEON) // arm64 (macOS): the SSE code through NEON
 #include "sse2neon.h"
 #else
@@ -535,6 +536,8 @@ namespace
     } g_stats;
 
     auto g_reportAt = ps2x::hostNow();
+    // VCS_EXIT_AT_FRAME: the final totals are out (verifyFinalReport): no periodic line after them
+    std::atomic<bool> g_finalReported{false};
 
     void report()
     {
@@ -1808,7 +1811,7 @@ namespace
             }
         }
         static auto reportAt = ps2x::hostNow();
-        if (ps2x::hostNow() - reportAt >= std::chrono::seconds(10))
+        if (!g_finalReported.load(std::memory_order_relaxed) && ps2x::hostNow() - reportAt >= std::chrono::seconds(10))
         {
             reportAt = ps2x::hostNow();
             std::fprintf(stderr, "[hle-verify] 0x02c0 re-draws: %llu exact, %llu memory off, %llu kicks off (shine: %llu clipped, %llu culled)\n",
@@ -1895,8 +1898,13 @@ namespace
             else
                 ++s.fastBad;
         }
+        // the clock every 1024th packet only (a read is a system call on some phones, ~2 us; docs/ANDROID.md
+        // "Speed and memory")
+        static std::atomic<uint32_t> sinceCheck{0}; // not thread_local: a TLS look-up per packet on Android
+        if (((sinceCheck.fetch_add(1, std::memory_order_relaxed) + 1u) & 1023u) != 0)
+            return;
         const auto now = ps2x::hostNow();
-        if (now - g_reportAt >= std::chrono::seconds(10))
+        if (!g_finalReported.load(std::memory_order_relaxed) && now - g_reportAt >= std::chrono::seconds(10))
         {
             g_reportAt = now;
             report();
@@ -2120,7 +2128,9 @@ namespace
         std::memcpy(vu + 52u * 16u + 8u, &variant, 4);
         (clipped ? g_native.clipped : g_native.drawn) += 1;
         g_native.vertices += nloop;
-        const auto now = ps2x::hostNow();
+        // the log's clock every 1024th packet only (a read is a system call on some phones, ~2 us)
+        static std::atomic<uint32_t> sinceCheck{0}; // not thread_local: a TLS look-up per packet on Android
+        const auto now = ((sinceCheck.fetch_add(1, std::memory_order_relaxed) + 1u) & 1023u) == 0 ? ps2x::hostNow() : g_reportAt;
         if (now - g_reportAt >= std::chrono::seconds(10))
         {
             g_reportAt = now;
@@ -2843,7 +2853,7 @@ namespace
                              kicksOk ? "ok" : "off", g_pred.vuKicks.size(), bad, firstBad);
         }
         static auto reportAt = ps2x::hostNow();
-        if (ps2x::hostNow() - reportAt >= std::chrono::seconds(10))
+        if (!g_finalReported.load(std::memory_order_relaxed) && ps2x::hostNow() - reportAt >= std::chrono::seconds(10))
         {
             reportAt = ps2x::hostNow();
             std::fprintf(stderr, "[hle-verify] setup programs: %llu exact, %llu memory off, %llu kicks off\n",
@@ -2992,3 +3002,17 @@ namespace
 
 void vcs::hleworld::setMeshCapture(WorldMesh *capture) { t_meshCapture = capture; }
 void vcs::hleworld::setMeshHint(const WorldMesh *hint) { t_meshHint = hint; }
+
+void vcs::hleworld::verifyFinalReport()
+{
+    g_finalReported.store(true, std::memory_order_relaxed);
+    if (g_stats.packets)
+        report();
+    if (g_redraw.exact + g_redraw.memBad + g_redraw.kicksBad)
+        std::fprintf(stderr, "[hle-verify] 0x02c0 re-draws: %llu exact, %llu memory off, %llu kicks off (shine: %llu clipped, %llu culled)\n",
+                     (unsigned long long)g_redraw.exact, (unsigned long long)g_redraw.memBad, (unsigned long long)g_redraw.kicksBad,
+                     (unsigned long long)g_redraw.shineClipped, (unsigned long long)g_redraw.shineCulled);
+    if (g_setup.exact + g_setup.memBad + g_setup.kicksBad)
+        std::fprintf(stderr, "[hle-verify] setup programs: %llu exact, %llu memory off, %llu kicks off\n",
+                     (unsigned long long)g_setup.exact, (unsigned long long)g_setup.memBad, (unsigned long long)g_setup.kicksBad);
+}

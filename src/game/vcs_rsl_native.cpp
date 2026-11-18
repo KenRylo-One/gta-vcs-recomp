@@ -354,8 +354,10 @@ namespace vcs::rslnative
 
         void report()
         {
+            if (!g_log) // before the clock: this runs at every flush (a read can cost ~2.4 us on a phone)
+                return;
             const auto now = ps2x::hostNow();
-            if (!g_log || now - g_reportAt < std::chrono::seconds(10))
+            if (now - g_reportAt < std::chrono::seconds(10))
                 return;
             g_reportAt = now;
             std::fprintf(stderr, "[rsl-native] flush: %llu native, %llu original (%llu of them FUN_001CFAE0, the rest plug-in callbacks), %llu original (no room)\n",

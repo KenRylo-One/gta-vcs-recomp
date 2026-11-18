@@ -23,6 +23,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "runtime/ps2_vu0_native.h"
 #include "runtime/ps2_audio_out.h"
+#include "platform/platform.h" // [gta-recomp] appInBackground (advanceIopEeCycles), pumpEvents, windowSize
 #include "runtime/ps2_perf.h"
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_hle_survey.h"
@@ -48,6 +49,8 @@
 #include <sstream>
 #include <ctime> // [gta-recomp] clock_gettime (PS2X_HOST_SPIKES)
 #include "runtime/ps2_host_std.h"
+#include "runtime/ps2_thread_placement.h" // [gta-recomp] fast / slow cores (docs/ANDROID.md "Speed and memory")
+
 
 namespace ps2_stubs
 {
@@ -1025,21 +1028,25 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
     {
         using Clock = std::chrono::steady_clock;
         static constexpr uint64_t kEeHz = 294912000u;
-        static constexpr uint64_t kMaxExtra = kEeHz / 20u; // 50 ms per batch
-        static constexpr uint64_t kMaxLag = kEeHz;         // 1 s
         static Clock::time_point origin = ps2x::hostNow();
         static uint64_t given = 0u; // EE-cycle equivalents handed to the IOP since `origin`
-        const auto hostNs = std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow() - origin).count();
+        // [gta-recomp] where a clock read is expensive (ps2x::fewClockReads: ~2.4 us on some phones), it is read only when the
+        // coarse clock has moved (ps2_iop_native::ClockGate): at most one tick stale whatever the batch rate - the IOP
+        // gets the lag at the next read (catchUpCycles), the total the same. A resync always reads it: a stale time there
+        // would replay the pause at the next read.
+        static const bool fewReads = ps2x::fewClockReads();
+        static ps2_iop_native::ClockGate gate;
+        static int64_t hostNs = 0;
+        // [gta-recomp] ... and every batch while the app is in the background (Android): a game thread blocked there on
+        // a render pipeline stopped with the main thread must not catch IOP time up with that wait - its sound would be
+        // discarded anyway (ps2AudioAway), and the music would skip ahead by it (docs/ANDROID.md "Speed and memory")
+        const bool resync = ps2_iop_native::takeClockResync() || platform::appInBackground();
+        if (!fewReads || resync || gate.due(ps2x::coarseNowNs()))
+            hostNs = std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow() - origin).count();
         const uint64_t hostCycles = static_cast<uint64_t>(static_cast<double>(hostNs) * (kEeHz / 1e9));
-        given += cycles;
-        if (hostCycles > given + kMaxLag)
-            given = hostCycles - kMaxLag;
-        if (hostCycles > given)
-        {
-            const uint64_t extra = std::min<uint64_t>(hostCycles - given, kMaxExtra);
-            cycles += extra;
-            given += extra;
-        }
+        // [gta-recomp] the arithmetic in ps2_iop_native::catchUpCycles (VCS_SELFTEST checks it); a resync after a pause
+        // on purpose (the app or window in the background) does not replay its time
+        cycles += ps2_iop_native::catchUpCycles(given, hostCycles, cycles, resync);
     }
     ps2perf::PhaseScope iopTime(ps2perf::Phase::Iop); // [gta-recomp]
     ps2_iop_native::tick(cycles);                     // [gta-recomp] native IOP-side time (runtime/ps2_iop_native.h)
@@ -2046,6 +2053,8 @@ namespace
         return nullptr;
     }
 
+    bool g_vu0FinalReported = false; // [gta-recomp] ps2Vu0VerifyFinalReport ran (VCS_EXIT_AT_FRAME; game thread)
+
     // PS2X_VU0_VERIFY=1: native result (a) vs interpreter (b): VF1..31, VI1..15, ACC, VU0 data
     void verifyVu0Native(const Vu0NativeEntry &entryConst, const R5900Context &a, const uint8_t *aData, const R5900Context &b,
                          const uint8_t *bData)
@@ -2082,7 +2091,7 @@ namespace
         }
         if (!what.empty() && ++entry.verifyMismatches <= 20u)
             std::fprintf(stderr, "[vu0verify] %s run %llu differs: %s\n", entry.name, static_cast<unsigned long long>(entry.verifyRuns), what.c_str());
-        if ((entry.verifyRuns % 20000u) == 0u)
+        if ((entry.verifyRuns % 20000u) == 0u && !g_vu0FinalReported) // [gta-recomp] none after the final totals
             std::fprintf(stderr, "[vu0verify] %s: %llu runs, %llu differed\n", entry.name, static_cast<unsigned long long>(entry.verifyRuns),
                          static_cast<unsigned long long>(entry.verifyMismatches));
     }
@@ -2094,6 +2103,15 @@ uint64_t ps2Vu0CodeHash(const uint8_t *code, uint32_t bytes)
     for (uint32_t i = 0; i < bytes; ++i)
         h = (h ^ code[i]) * 1099511628211ull;
     return h;
+}
+
+void ps2Vu0VerifyFinalReport() // [gta-recomp] runtime/ps2_vu0_native.h
+{
+    g_vu0FinalReported = true;
+    for (const Vu0NativeEntry &entry : vu0Natives())
+        if (entry.verifyRuns)
+            std::fprintf(stderr, "[vu0verify] %s: %llu runs, %llu differed\n", entry.name, static_cast<unsigned long long>(entry.verifyRuns),
+                         static_cast<unsigned long long>(entry.verifyMismatches));
 }
 
 void ps2RegisterVu0Native(uint32_t startPc, uint32_t codeBytes, uint64_t codeHash, Ps2Vu0NativeFn fn, const char *name)
@@ -3142,6 +3160,7 @@ void PS2Runtime::run()
 
     RUNTIME_LOG("Starting execution at address 0x" << std::hex << m_cpuContext.pc << std::dec);
     ThreadNaming::SetCurrentThreadName("MainThread"); // [gta-recomp] window, presenting, the HW backend's frames (VCS_PROFILE_THREAD)
+    ps2x::placeThisThread(ps2x::ThreadRole::Main); // [gta-recomp] fast / slow cores (docs/ANDROID.md "Speed and memory")
 
     // A blank image to use as a framebuffer
     present::Picture frameTex = present::createPicture(FB_WIDTH, FB_HEIGHT, false);
@@ -3156,6 +3175,7 @@ void PS2Runtime::run()
     ps2x::Thread gameThread(ps2x::kGuestThreadStack, true, [&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ps2x::placeThisThread(ps2x::ThreadRole::Game); // [gta-recomp]
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

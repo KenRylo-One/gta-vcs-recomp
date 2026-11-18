@@ -78,4 +78,18 @@ namespace vcs::rslworld
     // runs inside that emitter (sp: its guest stack pointer, deeper than the emitter's; ra: its return address - inside a
     // captured draw only when called from the draw, its flush or the plug-in callbacks, step 5f)
     void settlePending(uint8_t *rdram, uint32_t sp, uint32_t ra, uint32_t fn = 0u);
+
+    // The recordings' memory limit in bytes: VCS_RSL_RECORDINGS_MB (`env`; 0: no limit), else 256 MB - 96 MB on a device
+    // with less than 6 GB (`physicalBytes`, 0: unknown; phones, docs/ANDROID.md "Speed and memory" - one place needs
+    // ~36 MB, PERFORMANCE.md 31). Pure (VCS_SELFTEST).
+    size_t recordingBudgetFor(uint64_t physicalBytes, const char *env);
+
+    // The limit after the system said it is short of memory: 48 MB on a device with less than 6 GB, 0 (no change) on a
+    // larger or unknown one - SDL passes on every onTrimMemory, also each move to the background, and an 11 GB phone
+    // has no need to give up its recordings for that. Pure (VCS_SELFTEST).
+    size_t lowMemoryBudgetFor(uint64_t physicalBytes);
+
+    // The system is short of memory (Android's onTrimMemory): the limit drops to lowMemoryBudgetFor for the rest of the
+    // run. Any thread; the worker trims at its next chain.
+    void onLowMemory();
 }

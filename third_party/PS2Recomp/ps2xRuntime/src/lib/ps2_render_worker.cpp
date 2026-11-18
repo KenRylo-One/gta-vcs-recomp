@@ -16,6 +16,8 @@
 #include <thread>
 #include <cstring>  // [gta-recomp] libstdc++ (Linux) does not bring it in
 #include "runtime/ps2_host_std.h"
+#include "runtime/ps2_thread_placement.h" // [gta-recomp] fast / slow cores (docs/ANDROID.md "Speed and memory")
+
 
 namespace ps2_render_worker
 {
@@ -122,6 +124,7 @@ namespace ps2_render_worker
         void gsRun()
         {
             ThreadNaming::SetCurrentThreadName("GsStage");
+            ps2x::placeThisThread(ps2x::ThreadRole::GsStage); // [gta-recomp]
             t_onWorker = true;
             t_onGsStage = true;
             GsStage &g = gsState();
@@ -189,7 +192,14 @@ namespace ps2_render_worker
                             std::fprintf(stderr, "[gs-stage] command failed (unknown exception)\n");
                     }
                     if (c.type == kGsRun && c.b)
+                    {
                         g.framesPending.fetch_sub(1u, std::memory_order_seq_cst);
+                        // [gta-recomp] a frame's share at its end too: a ring that never empties (the stage is the
+                        // frame's limit) still reports its time (as the worker; docs/ANDROID.md "Speed and memory")
+                        const uint64_t now = nowNs();
+                        ps2perf::addGsStageTime(now - busySince);
+                        busySince = now;
+                    }
                 }
                 g.head.store(head + size, std::memory_order_seq_cst);
                 if (g.producerWaiting.load(std::memory_order_seq_cst))
@@ -225,9 +235,13 @@ namespace ps2_render_worker
         void run()
         {
             ThreadNaming::SetCurrentThreadName("RenderWorker");
+            ps2x::placeThisThread(ps2x::ThreadRole::RenderWorker); // [gta-recomp]
             t_onWorker = true;
             State &s = state();
             std::unique_lock<std::mutex> lock(s.mutex);
+            // [gta-recomp] the worker's time per busy period (as the GS stage's), not per item: a clock read is a system
+            // call on some phones (~2 us each, thousands of items a frame; docs/ANDROID.md "Speed and memory")
+            uint64_t busySince = 0;
             for (;;)
             {
                 s.workCv.wait(lock, [&] { return !s.queue.empty() || s.stopping; });
@@ -239,7 +253,8 @@ namespace ps2_render_worker
                 lock.unlock();
                 if (ps2x::fpControl() != item.csr)
                     ps2x::setFpControl(item.csr);
-                const uint64_t start = nowNs();
+                if (!busySince)
+                    busySince = nowNs();
                 try
                 {
                     item.work();
@@ -257,8 +272,18 @@ namespace ps2_render_worker
                         std::fprintf(stderr, "[render-worker] work failed (unknown exception)\n");
                 }
                 item.work = nullptr; // its captures (chain buffers) go outside the lock
-                ps2perf::addWorkerTime(nowNs() - start);
                 lock.lock();
+                if (s.queue.empty()) // idle from here: the busy period ends
+                {
+                    ps2perf::addWorkerTime(nowNs() - busySince);
+                    busySince = 0;
+                }
+                else if (item.frameEnd) // never idle (the worker is the frame's limit): a frame's share at its end, so
+                {                       // worker_ms does not read 0 then
+                    const uint64_t now = nowNs();
+                    ps2perf::addWorkerTime(now - busySince);
+                    busySince = now;
+                }
                 s.busy = false;
                 if (item.frameEnd)
                     --s.framesQueued;

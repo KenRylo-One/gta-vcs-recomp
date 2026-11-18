@@ -80,6 +80,32 @@ namespace ps2_iop_native
 
     uint64_t eeCycles() { return g_eeCycles.load(std::memory_order_relaxed); }
 
+    namespace
+    {
+        std::atomic<bool> g_clockResync{false}; // [gta-recomp] resyncClock
+    }
+
+    void resyncClock() { g_clockResync.store(true, std::memory_order_release); }
+
+    bool takeClockResync() { return g_clockResync.exchange(false, std::memory_order_acq_rel); }
+
+    uint64_t catchUpCycles(uint64_t &given, uint64_t hostCycles, uint64_t cycles, bool resync)
+    {
+        constexpr uint64_t kEeHz = 294912000u;
+        constexpr uint64_t kMaxExtra = kEeHz / 20u; // 50 ms per batch
+        constexpr uint64_t kMaxLag = kEeHz;         // 1 s
+        given += cycles;
+        if (resync) // a pause on purpose: its time is not replayed
+            given = std::max(given, hostCycles);
+        if (hostCycles > given + kMaxLag)
+            given = hostCycles - kMaxLag;
+        if (hostCycles <= given)
+            return 0;
+        const uint64_t extra = std::min<uint64_t>(hostCycles - given, kMaxExtra);
+        given += extra;
+        return extra;
+    }
+
     bool recording()
     {
         static const bool on = std::getenv("PS2X_RPC_RECORD") != nullptr;

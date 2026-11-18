@@ -21,3 +21,8 @@ void ps2RegisterVu0NativeRange(uint32_t startPc, uint32_t rangeStart, uint32_t r
 
 // FNV-1a 64 of a code range (for registering and checking).
 uint64_t ps2Vu0CodeHash(const uint8_t *code, uint32_t bytes);
+
+// [gta-recomp] PS2X_VU0_VERIFY's totals now: "[vu0verify] <name>: N runs, M differed" for every program that ran (the
+// periodic line comes every 20000 runs) - for a run that ends at a frame count (VCS_EXIT_AT_FRAME, tools/parity.py).
+// On the game thread (the programs' own).
+void ps2Vu0VerifyFinalReport();

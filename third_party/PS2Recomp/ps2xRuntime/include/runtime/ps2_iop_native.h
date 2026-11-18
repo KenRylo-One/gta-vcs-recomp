@@ -27,6 +27,33 @@ namespace ps2_iop_native
     void tick(uint64_t eeCycles);
     [[nodiscard]] uint64_t eeCycles(); // IOP time so far, in EE cycles
 
+    // [gta-recomp] The wall-clock catch-up of IOP time starts again from now, at the next batch: time the game did not
+    // run on purpose (the app or window in the background) is not replayed - else the SPU2 makes up to 1 s of sound at
+    // once and the sound lags the picture (Android). Any thread.
+    void resyncClock();
+    [[nodiscard]] bool takeClockResync(); // PS2Runtime::advanceIopEeCycles, on the EE thread
+
+    // [gta-recomp] The wall-clock catch-up's arithmetic (PS2Runtime::advanceIopEeCycles), a pure function so the self-test
+    // can check it: `given` (EE-cycle equivalents handed to the IOP so far) grows by `cycles`; with `resync` it jumps to
+    // the host clock (no replay); a lag over 1 s is cut to 1 s; the return value is the extra cycles for this batch, at
+    // most 50 ms of them.
+    [[nodiscard]] uint64_t catchUpCycles(uint64_t &given, uint64_t hostCycles, uint64_t cycles, bool resync);
+
+    // [gta-recomp] Where a precise clock read is expensive (ps2x::fewClockReads: ~2.4 us on some phones), the catch-up reads it
+    // only when the coarse clock (ps2x::coarseNowNs, a few ms a tick, ~30 ns a read) has moved: the host time it sees is
+    // then at most one tick old at any batch rate; catchUpCycles gives the lag at the next read, the total the same.
+    struct ClockGate
+    {
+        uint64_t lastCoarse = ~0ull;
+        [[nodiscard]] bool due(uint64_t coarseNs)
+        {
+            if (coarseNs == lastCoarse)
+                return false;
+            lastCoarse = coarseNs;
+            return true;
+        }
+    };
+
     // PS2X_RPC_RECORD=<file>: every RPC call to `sid`s listed in PS2X_RPC_RECORD_SIDS (hex, comma separated; all when
     // unset) is appended to <file> - IOP time (u64 EE cycles), sid, function, send size, receive size (u32 each), the
     // bytes sent, the reply's first word - so a native server can be replayed against the emulated IOP's run (tools/soundcheck.py). The time

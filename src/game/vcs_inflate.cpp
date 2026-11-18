@@ -437,9 +437,11 @@ namespace
 
     void report()
     {
+        if (!g_log) // before the clock (a read can cost ~2.4 us on a phone; docs/ANDROID.md "Speed and memory")
+            return;
         static auto at = ps2x::hostNow();
         const auto now = ps2x::hostNow();
-        if (!g_log || now - at < std::chrono::seconds(10))
+        if (now - at < std::chrono::seconds(10))
             return;
         at = now;
         std::fprintf(stderr, "[inflate] %llu calls natively, %.1f MB out in %.1f ms (slowest call %.2f ms, %u bytes), %llu to the original%s",

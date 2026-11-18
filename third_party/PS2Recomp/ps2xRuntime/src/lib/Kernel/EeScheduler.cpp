@@ -1838,7 +1838,6 @@ void EeScheduler::processDueDeadlines()
         std::chrono::steady_clock::time_point pacingDeadline{};
         {
             std::unique_lock lock(m_eventMutex);
-            const auto now = ps2x::hostNow();
             for (const ScheduledEvent &item : m_deadlines)
             {
                 if (item.deadlineCycle <= m_clock.cycle &&
@@ -1855,6 +1854,9 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
+            // [gta-recomp] the clock read only once a deadline is due by cycles (most calls have none: a read costs
+            // ~2.4 us on some phones, docs/ANDROID.md "Speed and memory")
+            const auto now = ps2x::hostNow();
             if (now < pacingDeadline)
             {
                 ps2perf::PhaseScope waitTime(ps2perf::Phase::Wait); // [gta-recomp]

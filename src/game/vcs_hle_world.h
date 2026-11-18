@@ -20,4 +20,9 @@ namespace vcs::hleworld
     void setMeshCapture(WorldMesh *capture);
     // the next world packet takes its mesh from here when it has the same vertex count (the replay of the same block)
     void setMeshHint(const WorldMesh *hint);
+
+    // PS2X_HLE_VERIFY's totals now - the world packets', the 0x02c0 re-draws' and the setup programs' lines, each when it
+    // checked something - for a run that ends at a frame count (VCS_EXIT_AT_FRAME, tools/parity.py). On the render
+    // worker (its counters' thread), after what was posted before.
+    void verifyFinalReport();
 }

@@ -38,6 +38,9 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_perf.h"
+#include "runtime/ps2_render_worker.h"
+#include "runtime/ps2_vu0_native.h"
+#include "game/vcs_hle_world.h"
 #include <ps2_recompiled_functions.h>
 
 #include <chrono>
@@ -1096,11 +1099,34 @@ namespace
         calls = nearFull = 0;
     }
 
+    // VCS_EXIT_AT_FRAME=N: at the N-th game frame, the verify modules' totals (PS2X_VU0_VERIFY, PS2X_HLE_VERIFY; their
+    // periodic lines come by the clock or every 20000 runs), then the game stops as on gamectl's "quit" - a parity run
+    // (tools/parity.py) that ends after the same frames on every device, however fast (docs/ANDROID.md
+    // "Speed and memory")
+    void exitAtFrame(PS2Runtime *runtime)
+    {
+        static const uint64_t at = [] {
+            const char *e = std::getenv("VCS_EXIT_AT_FRAME");
+            return e ? std::strtoull(e, nullptr, 10) : 0ull;
+        }();
+        static uint64_t frames = 0;
+        if (!at || ++frames != at)
+            return;
+        ps2Vu0VerifyFinalReport();
+        ps2_render_worker::post([] { vcs::hleworld::verifyFinalReport(); }); // on the worker, after what it was given
+        ps2_render_worker::fence(ps2_render_worker::FenceReason::Other);
+        std::fprintf(stderr, "[exit] game frame %llu (VCS_EXIT_AT_FRAME): the verify totals are above; stopping\n",
+                     static_cast<unsigned long long>(frames));
+        std::fflush(stderr);
+        runtime->requestStop();
+    }
+
     // Game frame boundary for the perf overlay (runtime/ps2_perf.h): FUN_002723E8 kicks the frame's VIF1 display
     // list (D1_CHCR = 0x145 at 0x27245C), once per rendered frame.
     PS2_GUEST_CC void markFrameKick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         ps2perf::markGameFrame();
+        exitAtFrame(runtime);
         vcs::profilerFrame(); // VCS_PROFILE_SPIKES (debug/profiler.h)
         vcs::applyDisplay(rdram); // widescreen preference / aspect (settings menu)
         vcs::rig::onGameFrame(rdram, ctx, runtime); // automation rig jobs (debug/rig.h)
