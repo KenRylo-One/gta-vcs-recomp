@@ -961,6 +961,15 @@ end, Im2D primitives drawn with the depth test off get the HUD's z (`VCS_HUD_RW=
 **From Im2D to the screen (2026-10-23, F12 draw dumps at 16:9, `PS2X_HW_DUMP`; `VCS_TRACE_HUDKEY=<n>`).**
 - The GS sees an Im2D vertex at (x - 0.5, y - 0.5) (the 2D code's pixel-centre bias) for most HUD draws, within 1/16 of
   (x, y) for others (the zone name, fades): a vertex's whole-pixel position finds it again with either rounding.
+- **Colours** (2026-11-18, `VCS_TRACE_HUDCOLOUR`): the GS gets an untextured Im2D vertex's RGB as it is (the fade's
+  000000), a textured one's halved (the loading screen's picture: Im2D ffffff, GS 7f7f7f - 0x80 is 1.0 on the GS).
+- **The sky is Im2D too.** The 2D pass (FUN_0021f348) draws it before CHud::Draw as full-width quads in screen pixels:
+  a gray base (202020 over 0..852 x 0..736), the horizon's bands, and above them the top colour (72acdd at 13:00 in
+  the flyover) up to y 0. When the camera looks up (the flyover's palm shot), the horizon is below the screen and the
+  top quad is the whole screen: the same four corners as a fade's quad. Positions alone put it in the HUD layer; the
+  fade-in then showed the gray base for ~75 frames and the sky in one frame (seen on every platform and with
+  `PS2X_HLE=0`; AetherSX2 fades the blue sky in with the rest). `vcs_hud.cpp` checks the colours of full-width
+  primitives too (docs/NATIVE_RENDERER.md "HUD layer").
 - The game draws the frame into the buffer at FBP 140 and copies it into the displayed one (FBP 0, DISPFB DBY = 2)
   with a plain full-screen copy in 40 strips (decal, no blending) at the start of the **next** frame. So what is shown
   is the previous frame's FBP 140, HUD included.
