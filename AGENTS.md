@@ -19,6 +19,7 @@ detailed knowledge lives in `docs/`:
 | [docs/TRAINER.md](docs/TRAINER.md) | The trainer (F5): what it does, how (the game's script commands), its check |
 | [docs/LINUX.md](docs/LINUX.md) | The Linux build: packages, flags, the Vulkan backend, what differs from Windows, the work list |
 | [docs/MACOS.md](docs/MACOS.md) | The macOS build (Apple Silicon): Apple's tools only, the Metal backend, sse2neon, what differs, the work list |
+| [docs/ANDROID.md](docs/ANDROID.md) | The Android build (in progress): an arm64 APK built on the PC with the NDK (`tools/android.py`), CHD discs, the parity record, the Vulkan compat profile for older phone GPUs, the work list |
 | [docs/LAUNCHER.md](docs/LAUNCHER.md) | The launcher and releases: what a release holds, the player's flow, the tools behind each button, the `@vcs` events, what was checked |
 
 **When you learn something about the game, write it into docs/game-internals.md in the same change.**
@@ -45,14 +46,15 @@ choices).
 |---|---|
 | `src/main.cpp` | Launcher: ISO, settings registration, runtime start |
 | `src/game/` | Game-specific code: overrides / hooks (`vcs_overrides.cpp`), native draw HLE (`vcs_hle_world.cpp`), display (`vcs_display.cpp`), the trainer (`vcs_trainer.cpp`), frame timing (`vcs_framerate.cpp`, per-frame mission meters `vcs_script_timing.cpp`, particles `vcs_particle_timing.cpp`, lightning / clouds / shake / other effects `vcs_effects_timing.cpp`), the player's controls (`vcs_input.cpp`; free aim `vcs_aim.cpp`; the pause menu's keys and mouse `vcs_frontend.cpp`), the game's music / effects levels as settings (`vcs_volume.cpp`), button prompts by device (`vcs_prompts.cpp`, its glyphs `vcs_glyph_art.cpp`), traffic / pedestrian density and draw distance (`vcs_world_detail.cpp`), the NPC drive-by's fire rate (`vcs_driveby.cpp`), mission scripts stuck above 30 fps (`vcs_script_fixes.cpp`) |
-| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`, MSL by `tools/hlsl_msl.py`), the RHI (backends `d3d11/`, `vulkan/`, `metal/`, `null/`; only they see a graphics API), SDL3 platform layer |
+| `android/` | Android's own Java (`java/com/gothamor/vcsrecomp/`): `VCSActivity` (SDL's activity with our library and test settings), `LauncherActivity` (the phone launcher's `NativeActivity`), `DiscPicker` / `DiscChoice` (the disc, shared by both), `CardBackup` / `MiniJson` (card backups in `backup.py`'s format); `hello/` (the pipeline's smoke test). The plain-Java classes are tested on the PC's JDK (`tools/tests/jdk.py`) |
+| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`, MSL by `tools/hlsl_msl.py`), the RHI (backends `d3d11/`, `vulkan/`, `metal/`, `null/`; only they see a graphics API), SDL3 platform layer (Android's folders, logcat and exit: `src/platform/android_host.*`) |
 | `src/sound/` | Sony's libsd on the host (the native sound driver in `src/game/vcs_sound.cpp` drives the SPU2 through it) |
 | `src/settings/`, `src/ui/` | Settings registry + vcs.ini, the in-game settings menu (F2), the trainer menu (F5) |
 | `src/debug/` | Crash handler, watchdog, sampling profiler, self-test, memory watch, the F3 game-state panel (`game_info.cpp`, also `gamectl.py gameinfo`) |
 | `third_party/PS2Recomp/ps2xRuntime` | The runtime (EE, VIF, VU1, GS HW backend, IOP host, stubs); our changes marked `[gta-recomp]` |
 | `game/vcs/` | Recompiler config, function map, VU1 upload list |
 | `tools/` | Python 3 tools (standard library only) - see below |
-| `launcher/` | `VCSLauncher.exe` / Linux `VCSLauncher` / macOS `VCSLauncher.app` (a CMake project of its own, no third-party code: its own window - Win32, X11 / Wayland or Cocoa -, renderer - D3D11, Vulkan or Metal, one `ui.hlsl` -, DirectWrite / FreeType / Core Text text, its own icons, animated UI, after uppies): disc, build tools, build, play - a front end over `tools/` (docs/LAUNCHER.md) |
+| `launcher/` | `VCSLauncher.exe` / Linux `VCSLauncher` / macOS `VCSLauncher.app` (a CMake project of its own, no third-party code: its own window - Win32, X11 / Wayland or Cocoa -, renderer - D3D11, Vulkan or Metal, one `ui.hlsl` -, DirectWrite / FreeType / Core Text text, its own icons, animated UI, after uppies): disc, build tools, build, play - a front end over `tools/` (docs/LAUNCHER.md). On Android the same code is `liblauncher.so`, the app's entry (`launcher/phone/`, `platform_android.cpp`; FreeType downloaded there) - the phone launcher |
 
 ## Build and run
 
@@ -91,6 +93,34 @@ python tools/rip_disc.py list|rip E: OUT.iso  # a PS2 disc in a DVD drive to an 
 python tools/chd.py info|iso X.chd [OUT.iso]  # a .chd disc (both kinds; the game and vcs_disc.py read them directly)
 python -m unittest discover tools/tests       # the regression tests (Python; some start build/vcs.exe; no game data -
                                              # VCS_TEST_PLAYER_DISC=1 adds the checks on the player's own disc)
+python tools/android.py doctor|check|build|install|push DISC|run 150 NAME --env K=V   # Android (docs/ANDROID.md): the SDK,
+                                             # the phone's GPU class, the APK with the NDK, adb install, the disc, a run with
+                                             # the PC's test settings (logcat to build/run/android-NAME.log)
+python tools/android.py doctor --json|start|backup|log --save [--serial S]   # the phone from the PC:
+                                             # the state as JSON, the player's start, the phone's card zipped
+                                             # (read only; backups/android), the phone's log into a file
+python tools/android.py launcher-check [--no-play] [--serial S]   # the phone launcher (docs/LAUNCHER.md
+                                             # "Android"): starts, draws, a page and Back, Play and the return
+                                             # (--no-play on a phone with the player's card: the game not started)
+python tools/android.py build-dir show|set P|reset   # where the Android build goes (default: <build>/android)
+python tools/android.py verify-apk APK        # an APK's layout: entries, stored and 16 KB-aligned .so, the manifest
+python tools/android.py touch-check [--rhi null]   # the touch controller on a phone: layout, sticks, buttons, MENU
+python tools/android.py lifecycle|relaunch|rig-check|movie-check|crash-test [--abort]|hello    # the phone checks
+                                             # (their code: tools/android_checks.py)
+                                             # (lifecycle --rhi vulkan: a new surface, a picture and the sound in
+                                             # time after each return; --first 200 on a slow loader such as the A50,
+                                             # --env K=V for the game)
+python tools/android.py validate [--seconds 70]   # Vulkan with Khronos' validation layer (put into the debug app's
+                                             # folder for one run through Android's GPU debug settings, never the APK)
+VCS_TARGET=android[:serial] python tools/rig.py ... # the rig (and the tools built on it) with the game on a phone;
+                                             # its control channel on PC port 47616 (PS2X_CONTROL_PORT=47616 for gamectl.py);
+                                             # bench.py and memcheck.py too (the phone's memory through adb)
+python tools/android.py verify-lib            # the library against Armv8.0-A + NEON (arm64-v8a's promise): llvm-objdump's
+                                             # own feature table; ~15 min, a check after a build, not in the gate
+python tools/parity.py extract LOG | compare A B    # the parity record: a verify run's deterministic fields, equal on
+                                             # every platform (the fast path's rounding bounded); VCS_EXIT_AT_FRAME=2000
+                                             # ends a verify run at frame 2000 with every module's totals
+                                             # (compare --frames 2000: both must have reached it)
 python tools/framerate_audit.py [--steps 15,30,60,100]   # behaviour per simulated second at forced time steps
 python tools/run.py 60 name                 # run 60 s with the window, log to build/run/name.log (0 s: until it exits; --hidden for tests)
 python tools/run.py 60 name --control       # + control channel for tools/gamectl.py
@@ -259,6 +289,11 @@ itself ("GTA Vice City Stories Launcher vX"), so the file has no heading. Follow
   game streams the same model in at another address, so such keys never stop coming. The RSL recordings were one
   (bounded since 2026-11-10, `VCS_RSL_RECORDINGS_MB`); `VCS_RSL_WORLD_LOG=1` prints what they hold, `tools/memcheck.py`
   is the check (PERFORMANCE.md 31).
+- No picture after a return to the app on Android, `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR` or a lost device in the log: a
+  swapchain that outlived the window's surface - `VCSActivity`'s `surfaceDestroyed` handshake ("[platform] the
+  window's surface goes: ...") and the new surface at the return (docs/ANDROID.md "Speed and memory").
+- A phone much slower than its CPU suggests: the clock's cost (`[selftest] info clock read`, `[clock]` in the log; the A50 ~2.4 us a read, a system call). Hot code must not read the precise clock per item: count, gate it by the
+  coarse clock (`ps2_iop_native::ClockGate`) or check the log switch first (docs/ANDROID.md "Speed and memory").
 - First things to grep in a log: `[ee] thread N -> dormant`, `[guest-branch:unlisted-resume]`.
 
 ## Working style for long autonomous runs

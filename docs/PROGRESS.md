@@ -1118,6 +1118,8 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `-DVCS_DXBC_CHECK_FXC=<fxc.exe>` | CMake: every D3D11 shader from `tools/hlsl_dxbc.py` also compiled by that fxc, the build failing on any byte that differs |
 | `VCS_FPS_LOG=1` | VBlanks and flips per second (was `VCS_FPS=1`; `VCS_FPS` is the frame rate cap) |
 | `VCS_TIMING=0\|1`, `VCS_FPS=30\|60\|120\|144\|-1\|0` | game timing original / frame-rate independent; frame rate cap (-1 display refresh, 0 unlimited) |
+| `VCS_EXIT_AT_FRAME=N` | at game frame N: the verify modules' totals (VU0, HLE world / re-draws / setup), then the game quits - the parity record at a frame count (`tools/parity.py`, docs/ANDROID.md "Speed and memory") |
+| `PS2X_CLOCK_READS=all\|few` | where a precise clock read is expensive (more than 400 ns: the A50, ~2.4 us), the perf phases use the coarse clock and the IOP's catch-up reads it once per coarse tick; `all` every read, `few` always fewer (docs/ANDROID.md "Speed and memory") |
 | `VCS_TIMESTEP=N` | independent timing: exactly 1/N s per game frame, unpaced (frame-dependence tests) |
 | `VCS_SKIP_MOVIES=0\|1` | play / skip the intro movies (Display > Skip intro movies); test tools default to 1 |
 | `PS2X_MC_BACKUP=0` | no automatic card backup (`<data>/backups/auto-*.zip`) before the game deletes or overwrites a card file |
@@ -1179,7 +1181,7 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `PS2X_TRACE_RPC=n` | first n SIF RPC events |
 | `PS2X_LOG_MPG=1`, `PS2X_DUMP_MPG_DIR=d` | VU1 microcode uploads |
 | `VCS_GS_STATS=s` | GS state histogram |
-| `VCS_SELFTEST=1` | recompiled libgcc helpers vs native; RenderWare's clip flags (`VCLIPw`) on known vertices; the MMI macros for PADDUH, PSUBUH, PABSW / H and PSxxVW against a scalar model (GitHub issue 80) |
+| `VCS_SELFTEST=1` | recompiled libgcc helpers vs native; RenderWare's clip flags (`VCLIPw`) on known vertices; the MMI macros for PADDUH, PSUBUH, PABSW / H and PSxxVW against a scalar model (GitHub issue 80); the disc read through a file descriptor against its path (`[selftest] disc by fd`, Android's disc picker) |
 | `VCS_TRACE_IMMEDIATE=1` | callers of the Im2D / Im3D draw entries with their first arguments, counted every 5 s (which game code draws a primitive) |
 | `VCS_TRACE_DELAY=1`, `VCS_TRACE_SOUND=1` | DelayThread calls; EE sound driver commands |
 | `PS2X_TRACE_SPU=1`, `PS2X_TRACE_IOP_DMA=1` | IOP SPU2/DMA/interrupt tracing |
@@ -1320,16 +1322,27 @@ Python scripts still usable on their own. docs/LAUNCHER.md has the whole of it; 
 | `PS2X_D3D_DEBUG=1` | D3D11 debug layer (needs Windows' Graphics Tools feature) |
 | `VCS_RHI=d3d11\|vulkan\|null` | the renderer for one run (Graphics > Graphics API when the build has two; docs/LINUX.md) |
 | `PS2X_RHI_DEBUG=1` | the API's validation layer: D3D11 debug layer / Vulkan's Khronos validation; their messages in the log (`[rhi] d3d11` once per kind, `[rhi] vulkan`) |
+| `VCS_TOUCH=0\|1\|2` | the touch controller Off / Auto / Always for one run (Touch page) |
+| `VCS_TOUCH_LOG=1` | the touch controller's fingers and pad, and what the game reads of it, twice a second (`[touch]`) |
+| `VCS_DISC_PICK=1` | Android debug builds: the player's disc picker (folder, list, saved choice) even with a test disc in the app's folder (docs/ANDROID.md "Disc picker") |
+| `VCS_DISC_CHECK=1` | what a picked disc goes through, on the disc given by path: every sector read again through a file descriptor (its offset not 0), then the game-disc check (SLUS_215.90 and its SHA-1); two `[disc] check` lines, exit 0 / 3 unreadable / 4 wrong disc (tools/tests/test_disc_backends.py) |
+| `PS2X_HW_LOG_KINDS=1`, `PS2X_HW_SKIP_KIND=<hex,...>`, `PS2X_HW_SKIP_MODE=<digits>`, `PS2X_HW_SKIP_SAMPLE=<digits>` | each draw kind once in the log / draws of those kinds, modes or sample variants not submitted - bisecting a draw that breaks a driver (Android's Vulkan) |
 | `PS2X_RHI_WARP=1` | D3D11 on WARP, Windows' software rasteriser: a third implementation for a picture that differs between GPU vendors (a few frames a second) |
 | `PS2X_RHI_STATS=1` | Vulkan: draws, descriptor writes, passes, suspended passes, barriers, uploads, CPU waits per frame, and input to GPU done (avg / p50 / p95) every 5 s; gs_hw: the input delay by stage |
 | `PS2X_RHI_GPU_TIME=1` | Vulkan: GPU time of the passes and the whole frame (`PS2X_GPU_TIMING=1`: per draw, breaking passes) |
 | `PS2X_HOST_SPIKES=<ms>` | main-loop frames whose work went over it, by phase (events, begin, frames, ui, window, present) with the main thread's CPU time; Vulkan: the frame's waits, draws with their CPU time in `prepareDraw` / `vkCmdDraw`, pipeline binds, descriptor pushes, passes, uploads, and the fence wait after it (PERFORMANCE.md 26) |
 | `PS2X_RHI_LOG_MEMORY=1` | Vulkan: every device memory allocation / free VMA makes, with its size and time |
 | `PS2X_RHI_STATIC_DEPTH=1` | Vulkan: depth test / write / compare in each pipeline, as before 2026-11-02 (now dynamic state, pipelines differing only there shared: PERFORMANCE.md 27) |
+| `PS2X_VK_COMPAT=1` / `=0` | Vulkan: the compat profile of older GPUs (render passes, descriptor sets, no dual-source blending, depth clamp or clip distances; docs/ANDROID.md "Compat profile") on any GPU - the desktop check of those paths; `0`: never (a GPU without the full path is then not usable) |
+| `PS2X_HW_POSTFX_SKIP=b\|t\|w\|s` | measurement letters (the picture is then wrong; docs/ANDROID.md "Speed and memory"): b / t the bloom / trails chain recognised and not drawn, w their copies back into the game's buffers left out, s the trails' smear strips left out (downsample and tint kept) |
+| `PS2X_HW_POST_SAMPLER=exact\|hw` | how the post effects (bloom, trails) read their own buffers: the GS's exact four-load filter or one hardware bilinear sample; default hw on the Vulkan compat profile (small GPUs: the A50 12.3 -> 15.1 fps), exact elsewhere (docs/ANDROID.md "Speed and memory") |
+| `PS2X_HW_COMPAT_ALPHA=0` | the Vulkan compat profile without its alpha-only draws - a measurement of their cost only (the target's alpha is then wrong; docs/ANDROID.md "Speed and memory") |
+| `PS2X_THREAD_PLACEMENT=off` / `game:fast,gs:fast,worker:slow,main:any` | Linux / Android: the heavy threads on the fast or slow cores (`cpu_capacity`); default none - a mask gained nothing on the phones (docs/ANDROID.md "Speed and memory") |
 | `PS2X_RHI_FULL_COPY=1` | Vulkan: a dynamic vertex / index buffer's whole capacity copied into the frame's ring, as before 2026-11-02 (now the bytes last written) |
 | `PS2X_RHI_REDUNDANT=1` | Vulkan: viewport, scissor, blend constants and vertex / index buffers recorded at every draw that set them, as before 2026-11-02 (now only when they change) |
 | `PS2X_HW_CB_DEDUPE=0`, `PS2X_HW_CB_LOG=1` | the GS draw / native constants written at every draw, as before 2026-11-02 (now only when they change); writes and skips every 5 s |
 | `PS2X_HW_SHADER_DEPTH=1` / `=0` | the GS pixel shader writes the depth (the default with D3D11 until 2026-11-04) / uses the rasterised depth, early depth rejection on (the default; PERFORMANCE.md 26, DECISIONS.md 2026-11-04) |
+| `PS2X_HW_DEPTH_CLIP=1` | native draws clip depth outside 0..1 instead of clamping it (what the Vulkan compat profile does; compare a run with it against one without) |
 | `PS2X_RHI_FULL_BARRIERS=1` | Vulkan: whole-pipeline barriers, as before the layout-based ones |
 | `PS2X_HOST_PACED=0`, `PS2X_FRAME_LEAD=0`, `PS2X_FRAME_LEAD_MARGIN_US=<us>` | frame-rate independent timing: the game's own deadline instead of the host's frames; no frame lead; the lead's margin (1500) - PERFORMANCE.md 19 |
 | `PS2X_WRITE_WATCH=1` (Linux) / `=0` (Windows) | the guest RAM write watch on Linux (opt-in there) / off on Windows - PERFORMANCE.md 20 |

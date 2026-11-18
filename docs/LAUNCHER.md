@@ -338,6 +338,61 @@ repository root, ~1 MB stripped, 27 s from scratch on the dev laptop.
   macOS runs from a quarantined download in place (App Translocation) is refused with "move it to Applications". The first start of an unsigned download needs
   System Settings > Privacy & Security > Open Anyway. CI: the `macos` job (macos-15), which `publish` waits for.
 
+## Android: the phone launcher (2026-11-17)
+
+On a phone the app opens on a launcher of its own, as the PC game starts from VCSLauncher (the user's choice,
+2026-11-17: "Phone screen, PC page removed"; docs/DECISIONS.md). The PC launcher's Android page is gone. Building
+and installing stay on the command line (`tools/android.py build / install`, docs/ANDROID.md).
+
+**What it is.** The launcher's own code, built for Android as `liblauncher.so` and packed into the game's APK next to
+`libmain.so`:
+
+- the shared layers: `core/`, `render/` (draw, font, icons, the Vulkan renderer), `ui/`, and Home's scene
+  (`screens/backdrop.cpp`, which no longer depends on the PC shell: `screens/backdrop.h`);
+- the phone's screens and model (`phone/phone_screens.cpp`, `phone/phone_model.cpp`): a rail of five pages - **Home**
+  (the scene, **Play**, the disc), **Disc** (choose another), **Saves** (back up, restore), **Settings** (theme, reduce
+  motion), **Help** (save a report, the version, the device, the licences) - laid out for a landscape phone of about
+  800 x 380 logical units;
+- an Android platform layer (`platform/platform_android.cpp`): the NDK's `android_native_app_glue`, touch as the mouse,
+  Back as Escape, the display cutout from Java; the renderer gets a `VK_KHR_android_surface` path;
+- text through FreeType (downloaded at its pin: `tools/deps.py`; its licence in the APK, its credit on Help) from the
+  phone's own fonts in `/system/fonts` (Roboto, Roboto Flex where the phone has it, Droid Sans Mono) - no fontconfig.
+
+**How it runs.** `LauncherActivity` (Java, a `NativeActivity` of `liblauncher.so`) is the app's MAIN entry, in a
+process of its own (`:launcher`): the game ends with `std::_Exit`, which must not take the launcher with it. The
+launcher's thread asks Java for what only Java can do (`phone::Services`, JNI in `phone/phone_android.cpp`):
+
+- **the disc**: the folder-and-list picker the game had, moved into `DiscPicker.java` and shared by both activities.
+  The choice is kept in the app's preferences (written at once, read again on each use: the two processes see each
+  other's changes). The launcher cannot check a disc (CHD is the game's), so the game checks it when it starts. Until
+  then the disc from before stays saved, with its read permission (and its folder's, also after another folder was
+  chosen): the game goes back to it when it refuses the new one (`DiscChoice.java`, tested on the PC's JDK by
+  `tools/tests/test_disc_choice.py`). Choosing a disc is refused while the game runs ("Quit the game first");
+- **Play**: starts `VCSActivity`. It is `singleInstance`, so the game has its own task; its quit
+  (`finishAndRemoveTask`) closes that task and the launcher is under it again;
+- **the saves**: `CardBackup.java` writes `tools/backup.py`'s format (`backup.json` and the files, in the card's order
+  - by modification time, as Android's Java has no birth time; every folder before what it holds),
+  to a place the player picks with Android's "save as" (refused while the game runs: it may be writing the card); a
+  restore reads a zip the player picks, asks first, keeps the card as it was in the app's own `files/backups`, writes
+  the new card into a folder of its own and moves it into place only when it is whole, and is refused while the game's
+  process runs. The code is plain Java: `tools/tests/test_card_backup.py` runs it on the PC's JDK against
+  `tools/backup.py`;
+- **the report**: a zip of the app's log (`logcat -d`: this app's lines only), `vcs.ini` and the device (model, SoC,
+  the GPU from the launcher's renderer, Android) - no saves, no disc image, no document addresses (the log can name
+  the disc's file).
+
+The launcher drops its renderer when its window goes (the game in front, the phone's Home) and makes it again when the
+window comes back: no GPU memory held while the game plays. Its settings are `launcher.ini` in the app's folder.
+
+**Tests.** The PC launcher compiles the phone screens with a stand-in for the phone (`phone/phone_services_fake.cpp`):
+`VCSLauncher --screenshot F.png --screen phone:home|disc|saves|settings|help --size 800x380 [--theme light]
+[--demo nodisc|busy|error|done]` draws them, and `--self-test` checks the phone model (what Home offers, the save
+count as `backup.py` counts, the texts, the theme, Back, an action's busy state and message, the touch logic of
+`platform/touch.h`) and draws each page offscreen. `python tools/android.py launcher-check [--no-play]` checks it on a
+phone: it starts and draws, the rail opens a page and Back returns, Play starts the game while the launcher lets go of
+its window, the game's own quit (at frame 300) brings the launcher back, Back on Home ends it, and opened again in the
+same process it draws again. If the launcher cannot draw on a phone, a dialog still offers Play. The app's icon is the launcher's own picture (`make_icon.py --android DIR`: an adaptive icon over the dusk scene).
+
 ## How it fits together
 
 ```
@@ -391,11 +446,12 @@ recompiler, the runtime headers it compiles in, the translate / sync scripts; `r
 | `python tools/deps.py list / fetch [DIR] / check [DIR]` | the FetchContent pins read from the CMake files (one list); nlohmann/json from its release archive (0.2 MB instead of a 188 MB clone) |
 | `python tools/release.py [--ref vX / --worktree] [--version X] [--launcher EXE]` | the release zip |
 | `python tools/vcs_disc.py check ISO [--json]` | the disc check, for scripts |
+| `python tools/android.py doctor --json / build / install / start / backup / log --save [--serial S]` | the phone from the PC (docs/ANDROID.md "PC launcher page"); `launcher-check`: the phone launcher |
 
 The launcher's command line: `--check`, `--build [--iso X]`, `--play [--iso X]`, `--self-test`, `--out FILE` (a GUI
 exe prints to the terminal that started it only through AttachConsole; `--out` for scripts and CI), and
 `--screenshot F.png`: the window rendered offscreen into a texture and saved - tests never put a window on the desktop.
-`--screen` picks what is shown (`setup:folder|disc|tools|game`, `home`, `task`, `sheet:saves|settings|help|folder`,
+`--screen` picks what is shown (`setup:folder|disc|tools|game`, `home`, `task`, `sheet:saves|settings|help|folder`, `phone:home|disc|saves|settings|help`,
 `dialog:restore|quit|cancel`, `gallery` - every widget in its states), `--demo` a sample state (`running`, `link`,
 `firstlink`, `error`, `done`, `playing`, `update`, `updated` - an update in place with Restart / Later, `gameerror`,
 `stale` - Home with the build out of date), `--after-update PID` waits for PID to end first (the Restart button's), `--then S --at T` switches after T seconds and `--frames N` saves N

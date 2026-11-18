@@ -130,6 +130,31 @@ as with L1). It does nothing of this while a control is bound to the wheel or wh
 - **Vibration**: the DualShock 2's motors on the gamepad's rumble, 0-200% (100% as on the PS2, 0% off). The game
   drives them itself (crashes, explosions, gunfire; game-internals.md 12a).
 
+## Touch
+
+On a touch screen (Android; also a PC's touch screen) an on-screen PS2 controller drives the same pad
+(src/game/vcs_touch.cpp; docs/ANDROID.md "Controls and sound"):
+
+- **Move stick** on the left half, **camera stick** on the right half: each centres where the thumb lands and stays
+  there while it is held (it never moves with the thumb); past the edge the tilt is full in the thumb's direction.
+- **Buttons** where a DualShock 2 has them: the face buttons bottom right, L1 / L2 and R1 / R2 in the top corners,
+  the D-pad beside L1 / L2, Select and Start at the top, L3 / R3 small in the bottom corners. A thumb rolls from one
+  face button to the next. A tap is held at least 100 ms, so the game sees it.
+- **MENU** and **TRAINER** at the top open the settings menu (F2) and the trainer (F5). On a phone they stay even when
+  the controller is hidden. Android's **Back** is Escape: it pauses the game, or closes a menu.
+- The touch page: **Touch controls** (Off / Auto / Always; Auto: shown after a touch, hidden while a gamepad - on a PC
+  also the keyboard - is used; on a phone shown from the start without a gamepad; the touch that brings it back only
+  shows it), **Size** (50-120%; on a screen narrower than 16:10 at most 100%: no room beside the picture),
+  **Opacity** (10-100%).
+- **The trainer by touch** (or a mouse click on a PC): a tap on a row applies it; on a row with a value the right
+  quarter steps forward, the quarter before it back (a row acts when the finger is lifted without moving); drag up /
+  down on the list to scroll it; `<` in the header goes back a page, `X` closes; the arrows' strip turns a page (its
+  left half up, its right half down - on a phone a tall strip with big arrows, the user's ask); the mouse wheel moves
+  the selection. On a phone the panel is 1.6x larger (rows a finger hits).
+- Fingers down while a menu has the input press nothing in the game until lifted. A mouse or a pen on Android is not
+  a finger.
+- A touch is never a mouse click for the game (SDL makes one for the menus): else every tap would also press Circle.
+
 ## The game's pause menu
 
 Escape (Start) opens it - also the Save menu a safehouse opens - and it works as a PC game's menu (src/game/vcs_frontend.cpp,

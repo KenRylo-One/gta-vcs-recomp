@@ -1129,7 +1129,11 @@ UV mapping per primitive fitted from the vertices, u = du/dx * x + offset in tex
   four blur passes (420 <-> 452: clear, then 35 quads at FIX 128 with colour 0x13 = a ~15% weight each, point
   sampling, tap offsets of a texel), added into 140 at FIX 100 (bilinear upsample, 0.4 x 0.57 texels per pixel).
 - Trails: 640x448 -> 512x512 at FBP 384 (bilinear, 1.25 x 0.875), blended back at FIX 7 from 103 strips with offsets
-  of up to 11 texels (a smear), then added at FIX 128 with a tint colour (0x10 0x03 0x09 at noon).
+  of up to 11 texels (a smear), then added at FIX 128 with a tint colour (0x10 0x03 0x09 at noon). The strips overlap:
+  104 quads (624 vertices) cover 860,104 pixels, 3.0 x the 640x448 frame (measured 2026-11-16 by summing the blend
+  draw's triangles at the flyover), so with the downsample and the tint the trails read about five frames' worth of
+  texels - cheap on a PC, a quarter of the frame rate on a small phone GPU with the GS's four-load filter
+  (docs/ANDROID.md "Speed and memory").
 - A 128x128 sample of the picture (5 x 3.5 texels per pixel, no offset) goes into the corner of FBP 420, plus an
   additive sun / glow sprite (64x64); right after, 3D draws (vehicles, z ~0.001) are textured from that 128x128
   corner - a reflection map refreshed every frame. After the bloom (which overwrites FBP 420) the sample is drawn

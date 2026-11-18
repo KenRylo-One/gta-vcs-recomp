@@ -1540,3 +1540,274 @@ images").
   `VCS_CHD_DECODERS=1` keeps the single-threaded reader as the reference.
 - **No read-ahead yet.** Parallel decoding alone took those reads under 20 ms. Read-ahead would decode hunks the game
   may never ask for.
+
+## 2026-11-15 - Android: a plan, not started (the user's request; the choices Claude's)
+
+The user asked whether the port can run on Android, with the disc as a `.chd` on the phone. The plan is
+docs/ANDROID.md. The choices in it:
+
+- **The PC builds the APK** (NDK, `arm64-v8a`, Android 10+). The APK holds the game's code, so it is the player's
+  own build like `vcs.exe`: never published, never committed, never in a release.
+- **No Gradle**: `tools/android.py` drives the SDK's `aapt2`, `javac`, `d8`, `zipalign` and `apksigner`, so build
+  logic stays in `tools/` (AGENTS.md). Gradle with SDL's `android-project` is the fallback.
+- **The disc through the system file picker**; "all files access" for test builds only. **CHD read directly**
+  (libchdr), DVD and CD-mode CHDs both: the user's disc is a CD-mode CHD, which `chdman extractdvd` (the launcher's
+  advice today) cannot convert.
+- **Older phone GPUs** (the user's Mali-G76: Vulkan 1.1, no dual-source blending, depth clamp or clip distances) get a
+  compat profile inside the Vulkan backend, not an OpenGL ES backend: the backend's 1.3 use is a few call sites behind
+  an interface that shows none of it, and GLSL ES has no `noperspective` and a -1..1 depth range. The profile is
+  checked on the PC first (`PS2X_VK_COMPAT=1`, scenes compare against D3D11). A review of the backend and the
+  GS shader made the case and gave the replacements and what to measure first.
+
+## 2026-11-15 - Android: how the port is tested (the user's rules; choices Claude's)
+
+- **The user's working rules for the port**: tests first where a test fits (deterministic ones are the gate, the rest
+  are checks), a review after every step that writes code, and no commits until the user says so.
+- **The parity record** is what is equal across runs and renderers, not totals: the reference on Windows (ANDROID.md) has
+  the same fast-path off packets in four runs with D3D11 and the null renderer.
+
+## 2026-11-15 - Android: the APK pipeline (choices Claude's)
+
+- **No Gradle, no zipalign**: `tools/android.py` drives aapt2, javac, d8 (one jar: d8.bat goes through cmd.exe's
+  8191-character limit) and apksigner; Python's zipfile stores the .so 16 KB aligned (zipalign's 0xD935 extra) and
+  `resources.arsc` stored and 4-aligned. `verify_apk` checks the unsigned and the signed APK; Google's
+  `zipalign -c -P 16` agrees.
+- **One signing key per PC**: `~/.android/debug.keystore` (Android Studio's). A key from another PC makes the install
+  fail, and the tool says that uninstalling deletes the saves.
+- **SDL's Java glue comes from the same SDL tree as the native code** (`FETCHCONTENT_SOURCE_DIR_SDL3` when `deps/`
+  supplies it): SDLActivity refuses a version mismatch.
+- **Environment for test runs**: debug builds only, intent extras `env.VCS_*` / `env.PS2X_*` / `env.SDL_*` (the
+  activity is exported, so any app could send extras); `singleInstance` loses extras on a running activity, so the
+  tools force-stop first.
+- **The control port on the phone is loopback TCP (INTERNET permission)**, open to every app on the phone while it
+  listens. It only listens on test runs (`PS2X_CONTROL` / hidden mode), on the PC through `adb forward tcp:47616`.
+  Whether to move it to an abstract Unix socket (`adb forward ... localabstract:`; no INTERNET permission) is decided
+  once the rig runs on the phone.
+- **`.gitignore`**: `*.apk`, `*.aab`, keystores and `.vcs-android-build-dir` - an APK holds the game's code, wherever
+  the build folder is set.
+
+## 2026-11-15 - Android: the game on a phone, and what "the same" means (choices Claude's)
+
+- **Parity is exact except the fast path's rounding.** The S24 Ultra's record equals Windows' in every exact field
+  (selftest, VU0, HLE setup / re-draws / clipper / GIF / env), in five runs. The fast path's "within 1 / off" packets
+  follow the compiler and the CPU's reciprocal (x86 `rcpps`, NEON `vrecpe`; LINUX.md and MACOS.md record their own
+  counts), and are not even always equal run to run on one phone (13 / 12 / 104 three times, then 9 / 12 / 87 after a
+  rebuild that touched no drawing code - a guess: thread timing). So `tools/parity.py` bounds them (32 packets, 256
+  vertices, about twice the most seen) and never compares them exactly in the gate; `--same-build` does, for looking
+  into a change. A wrong path shows thousands.
+- **Phone test runs use the PC's test settings** (`toolchain.test_window`: original timing at 30 fps, vcs.ini kept),
+  through `android.test_env`, so they stay in one place; `run --player` runs as a player starts it.
+- **The background pause on Android is not a setting**: an app in the background is paused and muted whatever
+  **Game → In the background** says, since it has no window to go on in. It is seen through an SDL event watch
+  (SDL's pump blocks while the app is paused) and held on the game thread.
+- **The crash handler chains to Android's own** (debuggerd: the tombstone) and writes its lines straight to logcat.
+  `VCS_CRASH_TEST=1` is the check on every platform.
+- **Only the platform layer sees SDL**: the Android host code is `src/platform/android_host.*`, and `main.cpp` declares
+  `SDL_main` itself instead of including SDL's header.
+
+## 2026-11-15 - Android: Armv8.0-A, the ABI's baseline (found on the user's third phone)
+
+The first Android builds targeted Armv8.2-A (every big phone core since about 2018). The user's Galaxy A50 (Exynos 9610,
+Cortex-A73 / A53) has Armv8.0 only - no LSE atomics - and the game died of SIGILL before its first log line (the crash
+handler, built for 8.2 too, could not report it). `arm64-v8a` promises Armv8.0, so that is the baseline now
+(`-march=armv8-a -mtune=cortex-a76`); atomics use the NDK's outline atomics, which pick LSE at run time.
+`tools/android.py verify-lib` disassembles the library and lists any later instruction outside those helpers. What 8.0
+costs a recent phone is measured later (ANDROID.md "Speed and memory"); a second library for 8.2+ phones (chosen at
+start) is the way if it matters.
+
+## 2026-11-15 - Android: the control channel is an abstract Unix socket; rig runs live inside the app
+
+- **`@vcs-control`, not 127.0.0.1:47615, on Android** (`ps2_control.cpp`): loopback TCP is open to every app with the
+  network permission; an abstract socket needs no permission, so the APK asks for none. Whether another app can
+  connect to it depends on SELinux's per-app separation - not verified here. It only listens on test runs (debug
+  builds: `PS2X_CONTROL` comes from intent extras, which VCSActivity takes only when debuggable). The PC reaches it with
+  `adb forward tcp:47616 localabstract:vcs-control`; 47616 so a game on the PC keeps 47615.
+- **A rig run's data folder is inside the app** (`files/rig-data`, through `run-as`): in the external folder the game
+  could read what adb pushed but not write into folders adb made. The player's own card (`files/mc0`) is never used.
+- **`VCS_TARGET`** chooses the machine for every rig-based tool, so the tools stay one set (no Android copies).
+
+## 2026-11-15 - Android: Vulkan on Adreno; the IOP clock after a pause (choices Claude's)
+
+- **A lost surface is not a lost device** (`rhi_vulkan.cpp`): Android destroys the window's surface in the
+  background. `VK_ERROR_SURFACE_LOST_KHR` at acquire or present marks the surface lost; the next swapchain is built on
+  a new surface from the window's callback. Chosen over the null renderer review's handshake (stop presenting inside the event
+  watch and wait for the render worker): the backend reacts to what Vulkan reports, on any platform, with no new
+  thread hand-off; 10 rounds on the S24 show it is enough there. To see again on Mali.
+- **SUBOPTIMAL ignored while the swapchain's transform differs from the screen's on purpose**: the backend keeps the
+  identity transform (the compositor rotates). Pre-rotation (`preTransform = currentTransform`, the rotation in the
+  presenter's last pass) is a measurement (ANDROID.md "Speed and memory"), not a correctness need.
+- **Blending off when the colour write mask is 0**: the same pixels on every GPU (nothing is written), and Adreno's
+  driver loses the device otherwise (untextured depth-only triangles, a few seconds into the game).
+- **The IOP's catch-up with the wall clock starts again after a pause on purpose** (`ps2_iop_native::resyncClock`,
+  called by the background hold): the time away is not game time. Before, up to 1 s of it was replayed - the SPU2 made
+  that much sound at once and the sound lagged the picture by ~300 ms for 40 s or more after every return. Stalls the
+  game did not choose (a hitch, a debugger) keep the old rule (forgiven down to 1 s, then replayed at 50 ms a batch).
+- **Vertical sync On by default on Android**, as on macOS: frames the screen never shows cost a phone battery and heat.
+  The setting stays.
+- **Landscape only on Android** (`SDL_HINT_ORIENTATIONS`): SDL otherwise asks for the user's orientation for a
+  resizable window, over the manifest.
+- **The validation layer stays out of the APK**: `android.py validate` puts the pinned Khronos layer into the debug
+  app's folder and switches it on through Android's GPU debug settings for one run, then off again.
+
+## 2026-11-15 - Android: the touch controller (choices Claude's, the anchored sticks the user's)
+
+- **An on-screen DualShock 2, not GTA-mobile style controls**: the game is the PS2 game, its prompts name PS2 buttons;
+  the touch pad feeds the same pad report as a gamepad (`vcs_touch.cpp`, read in `readPad`), so nothing in the game
+  changes. The layout sits in the side bands a 4:3 picture leaves on a phone.
+- **Icons for F2 / F5 instead of the plan's two- / three-finger gestures**: with a thumb on a stick and one on a button
+  two fingers are down all the time; gestures would fire in play.
+- **Sticks anchored where the thumb lands** (the user's wish after trying it, 2026-11-15): the first version dragged
+  the circle along past its edge; now it stays, past the edge the tilt is full.
+- **A tap is held 100 ms**: a 50 ms tap fell between two pad reads at 30 fps (START did nothing on the S24).
+- **A touch is not a mouse for the game**: SDL turns touches into left clicks, bound to Circle and the pause menu's
+  mouse; the platform layer keeps them for ImGui only.
+- **Back is Escape** (`SDL_ANDROID_TRAP_BACK_BUTTON`): by default Android's Back would close the game.
+- **The sound skips once after a stall** instead of resampling for half a minute (`ps2AudioCatchUpSkip`): a short jump
+  beats a long lag between sound and picture. It acts on the PC too, also after a game hitch (the IOP's catch-up then
+  overfills the buffer): measured once in the first loading, 296 ms skipped after 338 ms of silence. Kept: in step
+  with the game matters more than an unbroken backlog.
+- **Size at most 120 %, 100 % on screens narrower than 16:10**: above that hit circles overlap (the self-test checks
+  every pair on four screens); a 4:3 screen has no bands beside the picture.
+
+## 2026-11-16 - Android: the player's disc (the folder list the user's idea, the rest Claude's)
+
+- **A folder, then the game's own list** (the user's suggestion), not Android's single-file picker: an emulator's
+  way. The player grants one folder (`ACTION_OPEN_DOCUMENT_TREE`, a kept read permission, no storage permission); the
+  game lists the .iso / .chd files in it and three folders deep, the Vice City Stories names first. "Pick a single
+  file instead" stays for players who keep the disc elsewhere.
+- **The game reads through a file descriptor** (`IsoImage::openFd`): Android gives no path. The ISO is mapped from
+  the descriptor, a CHD read through `fdopen`. The picker's disc against the same disc by path: 2,025,968 sectors
+  equal on the S24 Ultra (`VCS_DISC_COMPARE`, 3 min 25 s).
+- **The disc is checked before it is kept**: one check for every way in (`main.cpp` `checkGameDisc`: `SLUS_215.90`
+  on it with the known SHA-1), then `confirmDisc` saves the choice. A wrong disc gives "Not the right disc" and the
+  list again; the folder is kept. The first version saved the choice at the tap and checked only the file's name: a
+  patched ISO was kept, and every start after closed without a word.
+- **A saved disc that cannot be opened is kept** ("Try again" / "Choose another"): the SD card may be out for one
+  start. A file that cannot be opened when picked gives a message and the list again, not an exit. The pickers show
+  local files only (`EXTRA_LOCAL_ONLY`): a cloud provider's descriptor cannot be mapped.
+- **The activity ends the game's wait when Android destroys it** (`onDestroy`): the thread blocked in `pickDisc`
+  returns "cancel" and the game exits, instead of a live process that SDL's next start ends at once.
+- **"Choose another folder..." opens Android's folder picker at once**, at the current folder; cancelling it keeps
+  the old folder and its list. The first version dropped the folder and asked the first question again (one tap
+  more; found on the S24, 2026-11-16). A replaced folder's permission is given back (Android caps them per app).
+- **A phone whose renderer cannot start says so** ("The game cannot start on this phone", with the driver's reason)
+  instead of closing without a word: the user's Pocket Air Mini (Vulkan 1.1) closed at once when started from the
+  home screen. It gets a picture with the compat profile.
+- Not possible through Android's picker: the root of a storage volume ("Can't use this folder") and the app's own
+  folder under `Android/data`. The players' docs say to choose a subfolder such as `Roms/PS2`.
+
+## 2026-11-16 - Android: the Vulkan compat profile (Claude's choices)
+
+- **A profile of the one Vulkan backend, not an OpenGL ES backend** (decided 2026-11-15, built now): the same RHI, the
+  same HLSL with one switch (`VCS_COMPAT`), the same picture checks.
+- **The blend without a second source is exact by construction** where C is per draw (the blend constant), and for
+  C = As by a second, alpha-only draw - except with GREATER and depth writes at a depth equal to the one already there (counted in the log, 0 so far; a stencil bit if it ever shows). The cheaper ways were rejected: writing C as the alpha loses the alpha that later
+  effects read from the game's frame buffers; the blend constant's alpha gives As back only for As <= 128. A CPU model in
+  `VCS_SELFTEST` checks every case. The cost - about a third more draws - is for the speed work to measure and, if
+  needed, to cut (for example one draw when the alpha cannot exceed 128).
+- **Depth clipped, not clamped**, on native draws: their vertex depth is already at most 1 and the PS2 clip planes cut
+  the rest; the PC's compat scenes match full Vulkan. `PS2X_HW_DEPTH_CLIP=1` checks it on any renderer.
+- **`PS2X_VK_COMPAT=1` makes the instance Vulkan 1.1**, so on a desktop GPU the compat paths cannot use 1.2 / 1.3 by
+  mistake, and the validation layer would say so.
+- **The parity record needs a GPU fast enough to reach the reference's point in 150 s**: on the PC's MX130 no Vulkan
+  run does (full or compat); the S24 Ultra in the compat profile equals the reference.
+- The Windows build tree here has `VCS_RHI_VULKAN=ON` now (with the host glslang), for the compat checks on the PC;
+  D3D11 stays the default renderer.
+
+## 2026-11-16 - Android: placement, memory, descriptor sets (Claude's choices, from measurements)
+
+- **No thread placement**: the plan's "threads by cpu_capacity" was built and measured. The first measurement was
+  broken: a placed thread passed its mask on to every thread it created later. With that fixed, a
+  mask gains nothing (the A50 17.2 / 17.7 fps, the GT78 20.6 / 23.8 with / without). The scheduler moves the heavy
+  threads at least as well as a fixed mask; the switch stays for experiments.
+- **The post effects sample their buffers with the hardware on the compat profile** (2026-11-17): the GS's own
+  bilinear filter - four loads with the wrap worked out per tap - made the trails cost the A50 (Mali-G72 MP3) a quarter
+  of its frame rate; one hardware bilinear sample reads the same texel centres and differs only in the precision of
+  the filter weights (at most about one step of 255 before the effects' blend factors). Exactness stays the default
+  where the GPU has the full path (PC, Mac, the S24); the small GPUs take the sample; `PS2X_HW_POST_SAMPLER` overrides
+  either way. The effects stay on screen - turning the trails off would also lose the game's colour tint.
+- **No pre-rotation for now** (the Vulkan step's note, measured 2026-11-17): the S24's display pipe turns the game's
+  layer inline (`DEVICE`, `ROT_90`, no rotator fence in a system trace) and the GT78's panel is landscape (transform
+  0) - nothing to save there. The A50 turns it with its 2D engine (`g2d`): the display waits ~22 ms a frame on it, and
+  the picture is read and written once more. Pre-rotation would move that into the GPU's last pass, and the GPU limits
+  the warm A50 - so it is the user's decision, with the numbers in docs/ANDROID.md "Speed and memory". The GT78
+  composes every app with its GPU (`CLIENT`, the home screen too), a cost the game cannot change.
+- **The renderer lets go of the window before Android destroys it** (2026-11-17): `VCSActivity` waits in
+  `surfaceDestroyed` (at most 1 s) until the Vulkan swapchain and surface are gone, as Android asks of a Vulkan app
+  and as SDL does for EGL only. Relying on the driver's error was not enough: the A50's Mali driver let a swapchain
+  be made on the old surface while the old one held the window (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`, once a lost
+  device). The 1 s bound keeps a blocked renderer from holding Android's UI thread; the return path still makes a
+  new surface after every stay in the background.
+- **Sound made while the app is in the background is discarded, and the queue is cleared at each stay**
+  (2026-11-17, Android): SDL pauses the output at the pause, and nothing queued then or made after can be heard in
+  time - it was dropped at the queue's cap, or heard as up to ~400 ms of old sound after the return. While away
+  the IOP's wall-clock catch-up resyncs each batch, so the game's music does not skip ahead by the time a blocked
+  game thread waited. Desktops are untouched (never "in the background" there; `game.background` mutes or
+  pauses as before).
+- **Fewer clock reads where a read is expensive** (2026-11-17): on the A50 a precise read is a system call (~2.4 us,
+  the kernel's guard for the Cortex-A73's timer erratum), and its game thread spent half its time there. Where the
+  start-up measurement says so (`ps2x::fewClockReads`), measurement-only readers (the perf phases) use the coarse clock
+  and the IOP's catch-up reads the precise one once per coarse tick; elsewhere nothing changes. Log checks read their
+  switch before the clock everywhere. `PS2X_CLOCK_READS=all` restores every read.
+- **The launcher's Android page runs `tools/android.py` only** (2026-11-17), as every other button runs a tool:
+  the page's state is a pure function of `android.py doctor --json`, checked by `--self-test` on fixtures. Replaced the
+  same day by the launcher on the phone (below).
+- **A launcher on the phone, the PC's Android page removed** (2026-11-17; the user: "Oh I thought the Android build
+  would have its own launcher", then "Phone screen, PC page removed"). The app opens on it, as the PC game starts from
+  VCSLauncher. It is the PC launcher's own code (core, render, ui, Home's scene) with phone screens and an Android
+  platform layer - one look, one code base - not a Java UI. Building and installing stay on the PC's command line.
+- **The phone launcher in a process of its own** (`:launcher`): the game ends with `std::_Exit`, which would end the
+  launcher too in one process. The two share the disc's choice through the app's preferences (written with `commit`,
+  read with MODE_MULTI_PROCESS) and the card through the app's files folder.
+- **The game's quit stays `finishAndRemoveTask`**, not `finish()` as the plan said: VCSActivity is singleInstance, so
+  it has a task of its own, and closing that task brings back the launcher under it (launcher-check: the game quits
+  by itself at frame 300, `VCS_EXIT_AT_FRAME` passed on by the launcher's Play in debug builds), with no empty task left
+  in the recent apps.
+- **Play passes no disc address** (the plan had it as an extra): the game reads the choice from the shared
+  preferences, as it does when started on its own, so there is one way the disc reaches it.
+- **The launcher's disc pick keeps the disc from before until the game checks the new one** (2026-11-18, from the
+  last review): the launcher cannot check a disc (a .chd needs the game's reader), so its pick is saved unchecked. The
+  disc from before stays saved beside it with its read permission - and with its folder's, when it came from the
+  folder's list, also after the player chose another folder; the game lets them go when the new disc passes and goes
+  back to the old one when the new one fails. Before, a wrong file or another folder chosen in the launcher lost the
+  disc that worked. The launcher's Choose is refused while the game runs (it may be checking the saved disc).
+- **The rig's tools keep their own "on a phone" lines** (from the same review, which named it a possible Shotgun
+  Surgery): `rig.Game.start` and `android.start_session` already are the target layer; what is left in bench.py,
+  memcheck.py and scenes.py is what differs per tool (a PC folder it never reads, the memory limit, how memory is
+  read). A target object would move those lines without removing a branch.
+- **Phone card backups are ordered by modification time** (CardBackup, every platform): Android's Java has no birth
+  time and a restore cannot set one, so a restore followed by a backup keeps its order only by the times it can put
+  back. The game's order within a save folder travels in its `.ps2x-order` file. The PC's JDK runs the same code in the
+  tests, so this rule is checked everywhere.
+- **FreeType downloaded for the phone launcher** (pinned, its licence in the APK): an app has no system FreeType or
+  fontconfig. Fonts are the phone's own (/system/fonts by name), nothing bundled.
+- **A touch presses a frame after it lands** (`platform_android.cpp`): `ui::interact` clicks what was under the
+  pointer the frame before, and a touch has no hover before it.
+- **The phone's own theme for dialogs** (`Theme.DeviceDefault.NoActionBar.Fullscreen`, both activities): the disc
+  picker's and the launcher's dialogs looked like Android 2's under `Theme.NoTitleBar.Fullscreen`.
+- **Phone backups in a folder of their own** (backups/android): the PC's Restore never offers one until a phone
+  card restored onto the PC is checked - the phone's tar keeps modification times only, the card's order hangs on
+  creation times (game-internals.md 10c). A backup reads the phone; nothing writes to a player's phone card.
+- **A release refuses Android builds** (.apk, .aab, .apks, .xapk, libmain.so - the compiled game - and keystores):
+  distribution stays source-only, as for the PC.
+- **The parity record at a frame count** (`VCS_EXIT_AT_FRAME`): the same frames on every device instead of a guessed
+  length. The env pass's packet counts follow the frame rate there (a slow device draws fewer frames of the scene),
+  so they are notes within 10 %, not exact fields.
+- **The APK carries the licences of what is built into it** (`assets/licenses/`, `android.py` `APK_LICENSES`; the
+  build stops when one is missing): libmpeg2's Apache-2.0 asks for its LICENSE and NOTICE with every binary. zstd's
+  text lives in `android/licenses/`, as libchdr's copy of zstd has none.
+- **The low-memory limit only below 6 GB**: SDL turns every `onTrimMemory` into its low-memory event, also each move
+  to the background, so on a large phone the event says little; the heap's free pages still go back everywhere.
+- **The recordings' limit follows the device's memory** (96 MB below 6 GB) and drops to 48 MB on Android's low-memory
+  signal, which also comes at every move to the background - when Android picks apps to end. The trim itself runs at
+  the worker's next chain (it cannot run while the game is paused); the heap's free pages go back at once.
+- **Dynamic uniform buffers on the compat profile** instead of a set per draw: the same bindings, the offsets in the
+  bind. Not on the full path (push descriptors write only what changed already).
+- **Phone measurements**: one-second frame-rate samples on the GT78 vary by a factor of two between runs of one build;
+  CPU costs are compared with `PS2X_RHI_STATS`, not with single scene samples.
+- **The movies on Android through a bundled libmpeg2** (Apache-2.0, AOSP's own decoder), not FFmpeg and not
+  MediaCodec: FFmpeg's configure needs a POSIX shell and a path without spaces on this Windows PC, and MediaCodec has
+  no MPEG-2 decoder on Samsung's phones (the S24, the A50). libmpeg2 builds with CMake from its source list and gives
+  the same pictures on every phone.
+- **Clock reads off the hot paths**: on the A50 a read is a system call (2 us); the per-packet and per-draw reads for
+  10-second log lines now look at the clock every 1024th / 256th time.
