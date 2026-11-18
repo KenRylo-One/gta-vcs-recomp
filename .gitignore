@@ -19,6 +19,14 @@ ghidra/export/
 
 # --- Build outputs ---
 build/
+# Android (docs/ANDROID.md): an APK holds the game's code - never commit one, wherever the build folder is
+# (tools/android.py build-dir set); signing keys stay out too
+*.apk
+*.aab
+*.keystore
+*.jks
+*.idsig
+.vcs-android-build-dir
 out/
 .vs/
 .vscode/
