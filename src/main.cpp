@@ -48,16 +48,20 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -81,6 +85,110 @@ namespace
 {
     using vcs::disc::kElfName;
     using vcs::disc::kElfSha1;
+
+    // VCS_DISC_COMPARE's second pass: the other image opened again (a cold cache), read from 4 threads at once at
+    // scattered ranges - a CHD's decoders and cache under several readers (docs/DISC.md "CHD images").
+    bool compareScattered(const vcs::IsoImage &disc, const fs::path &otherPath)
+    {
+        std::string error;
+        const std::unique_ptr<vcs::DiscSource> other = vcs::openDiscSource(otherPath, error);
+        if (!other)
+        {
+            std::printf("[disc] compare: cannot open the other image again: %s\n", error.c_str());
+            return false;
+        }
+        constexpr int kThreads = 4, kReadsEach = 64;
+        constexpr uint64_t kMostSectors = 64;
+        const uint64_t sectors = disc.totalSectors();
+        if (sectors == 0)
+            return true;
+        std::atomic<int64_t> firstBad{-1};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t)
+            threads.emplace_back([&, t] {
+                uint32_t seed = 12345u + uint32_t(t) * 7919u;
+                const auto next = [&seed] {
+                    seed = seed * 1664525u + 1013904223u;
+                    return seed >> 8;
+                };
+                std::vector<uint8_t> a, b;
+                for (int i = 0; i < kReadsEach; ++i)
+                {
+                    const uint64_t lba = next() % sectors;
+                    const uint32_t count = 1 + uint32_t(next() % std::min(kMostSectors, sectors - lba));
+                    const size_t bytes = size_t(count) * vcs::IsoImage::kSectorSize;
+                    a.resize(bytes);
+                    b.resize(bytes);
+                    if (!disc.readSectors(static_cast<uint32_t>(lba), count, a.data()) ||
+                        !other->read(lba * vcs::IsoImage::kSectorSize, bytes, b.data()) ||
+                        std::memcmp(a.data(), b.data(), bytes) != 0)
+                    {
+                        int64_t none = -1;
+                        firstBad.compare_exchange_strong(none, static_cast<int64_t>(lba));
+                        return;
+                    }
+                }
+            });
+        for (std::thread &t : threads)
+            t.join();
+        if (firstBad.load() >= 0)
+        {
+            std::printf("[disc] compare: a scattered read from sector %lld differs or failed\n",
+                        static_cast<long long>(firstBad.load()));
+            return false;
+        }
+        std::printf("[disc] compare: %d threads, %d scattered reads equal\n", kThreads, kThreads * kReadsEach);
+        return true;
+    }
+
+    // VCS_DISC_COMPARE=<other image>: every sector of the disc against the other image (an .iso against a .chd of it;
+    // tools/tests/test_disc_backends.py), then scattered reads from several threads; "[disc] compare" lines, exit 0
+    // when equal. Before the game starts.
+    int compareDiscs(const vcs::IsoImage &disc, const fs::path &otherPath)
+    {
+        std::string error;
+        const std::unique_ptr<vcs::DiscSource> other = vcs::openDiscSource(otherPath, error);
+        if (!other)
+        {
+            const std::u8string name = otherPath.u8string();
+            std::printf("[disc] compare: cannot open %s: %s\n", std::string(name.begin(), name.end()).c_str(), error.c_str());
+            return 1;
+        }
+        const uint64_t sectors = disc.totalSectors();
+        const uint64_t otherSectors = other->size() / vcs::DiscSource::kSectorSize;
+        if (sectors != otherSectors)
+        {
+            std::printf("[disc] compare: %llu sectors against %llu\n", static_cast<unsigned long long>(sectors),
+                        static_cast<unsigned long long>(otherSectors));
+            return 1;
+        }
+        constexpr uint32_t kChunk = 512;
+        std::vector<uint8_t> a(size_t(kChunk) * vcs::IsoImage::kSectorSize), b(a.size());
+        for (uint64_t lba = 0; lba < sectors; lba += kChunk)
+        {
+            const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(kChunk, sectors - lba));
+            const size_t bytes = size_t(count) * vcs::IsoImage::kSectorSize;
+            const bool readA = disc.readSectors(static_cast<uint32_t>(lba), count, a.data());
+            const bool readB = other->read(lba * vcs::IsoImage::kSectorSize, bytes, b.data());
+            if (!readA || !readB)
+            {
+                std::printf("[disc] compare: cannot read sectors %llu-%llu\n", static_cast<unsigned long long>(lba),
+                            static_cast<unsigned long long>(lba + count - 1));
+                return 1;
+            }
+            if (std::memcmp(a.data(), b.data(), bytes) != 0)
+            {
+                uint32_t i = 0;
+                while (std::memcmp(a.data() + size_t(i) * vcs::IsoImage::kSectorSize,
+                                   b.data() + size_t(i) * vcs::IsoImage::kSectorSize, vcs::IsoImage::kSectorSize) == 0)
+                    ++i;
+                std::printf("[disc] compare: sector %llu differs\n", static_cast<unsigned long long>(lba + i));
+                return 1;
+            }
+        }
+        std::printf("[disc] compare: %llu sectors equal\n", static_cast<unsigned long long>(sectors));
+        return compareScattered(disc, otherPath) ? 0 : 1;
+    }
 
     class MappedDisc final : public IPS2DiscImage
     {
@@ -802,7 +910,7 @@ namespace
             std::string ext = entry.path().extension().string();
             for (char &c : ext)
                 c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (entry.is_regular_file() && ext == ".iso")
+            if (entry.is_regular_file() && (ext == ".iso" || ext == ".chd")) // a .chd reads too (src/disc/disc_source)
                 return entry.path();
         }
         return {};
@@ -883,6 +991,17 @@ int main(int argc, char *argv[])
         {
             std::cerr << "Cannot read disc image " << isoPath.string() << ": " << iso.error() << std::endl;
             return vcs::disc::kExitDiscUnreadable;
+        }
+        {
+            const std::u8string name = isoPath.u8string(); // UTF-8 (path::string() can throw outside the code page)
+            std::printf("[disc] %s, %u sectors: %s\n", iso.kind(), iso.totalSectors(),
+                        std::string(name.begin(), name.end()).c_str());
+        }
+        if (const char *other = std::getenv("VCS_DISC_COMPARE"); other && *other)
+        {
+            const int code = compareDiscs(iso, fs::path(other));
+            std::fflush(stdout);
+            return code;
         }
 
         const fs::path data = dataDirectory();
