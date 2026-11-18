@@ -33,7 +33,11 @@
 #include "model/disc_check.h"
 #include "model/system.h"
 #include "model/tasks.h"
+#include "phone/phone_model.h"
+#include "phone/phone_screens.h"
+#include "phone/phone_services_fake.h"
 #include "platform/platform.h"
+#include "platform/touch.h"
 #include "render/draw.h"
 #include "render/font.h"
 #include "render/renderer.h"
@@ -45,6 +49,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -207,6 +212,93 @@ namespace
                       "disc check: another .chd names both commands");
                 fs::remove_all(dir, ec);
             }
+            // the phone launcher's model (docs/LAUNCHER.md "Android"): what Home offers, the save count, the texts
+            {
+                phone::State s;
+                phone::HomeView v = phone::homeView(s);
+                check(v.action == phone::Action::Disc && !v.canPlay, "phone: no disc - Home offers Choose disc");
+                s.disc = {"vcs.iso", 1680000000ull};
+                v = phone::homeView(s);
+                check(v.action == phone::Action::Play && v.canPlay && v.discLine == "vcs.iso  \xC2\xB7  1.7 GB",
+                      "phone: a disc - Home offers Play: " + v.discLine);
+                s.busy = phone::Action::Backup;
+                check(!phone::homeView(s).canPlay, "phone: Play waits while a backup runs");
+                check(phone::countSaves({"mc0/BASLUS-21590VCS", "mc0/BASLUS-21590VCS/1 In the beginning",
+                                         "mc0/BASLUS-21590VCS/icon.sys", "mc0/BASLUS-21590VCS/8 Last Stand",
+                                         "mc0/BASLUS-21590VCS/1x", "2 top"}) == 2,
+                      "phone: save slots counted as tools/backup.py count_saves");
+                check(phone::savesText(-1).empty() && phone::savesText(0) == "No saves yet" && phone::savesText(1) == "1 save" &&
+                          phone::savesText(12) == "12 saves",
+                      "phone: save counts in words");
+                check(phone::sizeText(640000000ull) == "640 MB" && phone::sizeText(4700000000ull) == "4.7 GB", "phone: sizes");
+                s.theme = "system";
+                s.systemDark = false;
+                const bool light = !phone::darkTheme(s);
+                s.theme = "dark";
+                check(light && phone::darkTheme(s), "phone: the theme follows the phone unless chosen");
+                phone::Page page{};
+                check(phone::parsePage("saves", page) && page == phone::Page::Saves && !phone::parsePage("android", page),
+                      "phone: page names");
+                for (const char *name : {"home", "disc", "saves", "settings", "help"})
+                    check(phone::parsePage(name, page) && std::string(phone::pageName(page)) == name,
+                          std::string("phone: the log names the page ") + name);
+                // the names LauncherActivity.perform takes
+                check(std::string(phone::actionName(phone::Action::Disc)) == "disc" &&
+                          std::string(phone::actionName(phone::Action::Backup)) == "backup" &&
+                          std::string(phone::actionName(phone::Action::Restore)) == "restore" &&
+                          std::string(phone::actionName(phone::Action::Report)) == "report" &&
+                          std::string(phone::actionName(phone::Action::Play)) == "play" &&
+                          std::string(phone::actionName(phone::Action::None)).empty(),
+                      "phone: the actions' names for the Java side");
+                // Android's Back: a page goes Home, Home leaves the app
+                phone::FakeServices fake;
+                phone::init(fake, phone::Page::Saves);
+                phone::back();
+                const bool home = phone::page() == phone::Page::Home && !fake.quitAsked;
+                phone::back();
+                check(home && fake.quitAsked, "phone: Back on a page goes Home, Back on Home leaves");
+                check(phone::state().saves == 3 && phone::state().disc.name == "Vice City Stories (USA).iso",
+                      "phone: the screens read the services at the start");
+                // a button's action: busy until the services say it ended, one at a time, then its message
+                phone::init(fake, phone::Page::Saves);
+                fake.started.clear();
+                phone::act(phone::Action::Backup);
+                const bool busyNow = phone::state().busy == phone::Action::Backup;
+                phone::act(phone::Action::Restore); // refused while the backup runs
+                phone::poll();
+                check(busyNow && fake.started == std::vector<phone::Action>{phone::Action::Backup} &&
+                          phone::state().busy == phone::Action::None &&
+                          phone::state().message == "Done: backup" && !phone::state().messageError,
+                      "phone: an action is busy until it ends, one at a time, then its message");
+                phone::FakeServices failing("error");
+                phone::init(failing, phone::Page::Saves);
+                phone::poll();
+                check(phone::state().messageError && phone::state().message.find("no space left") != std::string::npos,
+                      "phone: a failed action's message is an error");
+            }
+            // a finger as the mouse (platform/touch.h, the phone launcher's): the press a frame after it lands
+            {
+                using namespace platform::touch;
+                State t;
+                down(t);
+                const Step a = frameEnd(t);
+                const Step b = up(t);
+                check(a.press && !a.release && b.release && t.phase == Phase::None, "touch: land, press next frame, lift releases");
+                down(t);
+                const Step c = up(t);
+                const Step d = frameEnd(t), e = frameEnd(t), f = frameEnd(t);
+                check(!c.release && d.press && !d.release && e.release && !f.press && !f.release,
+                      "touch: a tap inside one frame - the press, then the release a frame later");
+                down(t);
+                cancel(t);
+                const Step g = frameEnd(t);
+                check(!g.press && !g.release && t.phase == Phase::None, "touch: a cancelled touch presses nothing");
+                down(t);
+                up(t);
+                down(t); // a second landing before the first tap's release
+                const Step h = frameEnd(t), i = frameEnd(t), j = frameEnd(t);
+                check(h.press && i.release && j.press && t.phase == Phase::Pressed, "touch: a second landing waits for the first release");
+            }
             // the renderer and the fonts, offscreen (a GPU, or WARP without one)
             std::string renderError;
             const bool rendered = render::rendererInit(nullptr, 64, 64, renderError) && render::fontsInit(renderError);
@@ -218,6 +310,38 @@ namespace
                 check(rendered, rendered ? "renderer: " + render::rendererStats.api + " (" + render::rendererStats.adapter +
                                                "), " + render::fontRasterizer()
                                          : "renderer: " + renderError);
+            // the phone screens drawn with the stand-in services (the phone launcher's own code, offscreen): each page
+            // a picture, not one colour
+            if (rendered)
+            {
+                phone::FakeServices services;
+                const int w = 800, h = 380;
+                for (const char *name : {"home", "disc", "saves", "settings", "help"})
+                {
+                    phone::Page page{};
+                    phone::parsePage(name, page);
+                    phone::init(services, page);
+                    std::vector<uint8_t> rgba;
+                    int rw = 0, rh = 0;
+                    for (int frame = 0; frame < 3; ++frame)
+                    {
+                        render::rendererWaitForFrame();
+                        render::fontsBeginFrame();
+                        render::beginFrame(float(w), float(h));
+                        ui::beginFrame(1.0f / 60, 10.0 + frame); // past the pages' reveal
+                        phone::frame(float(w), float(h), {});
+                        ui::endFrame();
+                        platform::endFrame();
+                        render::endFrame();
+                        render::rendererRender(phone::clearColor(), w, h);
+                    }
+                    const bool read = render::rendererReadback(rgba, rw, rh) && rw == w && rh == h;
+                    size_t differ = 0;
+                    for (size_t p = 4; read && p < rgba.size(); p += 4 * 97) // a sample of the pixels against the first
+                        differ += std::memcmp(&rgba[p], &rgba[0], 3) != 0;
+                    check(read && differ > rgba.size() / (4 * 97) / 10, std::string("phone: the ") + name + " page draws");
+                }
+            }
             render::fontsShutdown();
             render::rendererShutdown();
             std::printf("%s\n", failed ? "self-test FAILED" : "self-test ok");
@@ -256,6 +380,10 @@ namespace
         double cpuTotalMs = 0, cpuMaxMs = 0, renderTotalMs = 0;
     };
     Loop g_loop;
+
+    // --screen phone:<page>: the phone launcher's screens with the PC's stand-in services
+    bool g_phone = false;
+    phone::FakeServices *g_phoneServices = nullptr;
 
     void drawStats()
     {
@@ -315,14 +443,18 @@ namespace
         render::fontsBeginFrame();
         render::beginFrame(float(platform::window.width), float(platform::window.height));
         ui::beginFrame(std::min(float(dt), kMaxFrameDt), wall);
-        screens::frame(*L.app);
+        if (g_phone)
+            phone::frame(float(platform::window.width), float(platform::window.height), {});
+        else
+            screens::frame(*L.app);
         if (L.stats)
             drawStats();
         ui::endFrame();
         platform::endFrame();
         render::endFrame();
         const double renderStart = platform::now();
-        render::rendererRender(screens::clearColor(), platform::window.width, platform::window.height);
+        render::rendererRender(g_phone ? phone::clearColor() : screens::clearColor(), platform::window.width,
+                               platform::window.height);
         const double end = platform::now();
         L.renderMs = float((end - renderStart) * 1000.0);
         L.renderTotalMs += L.renderMs;
@@ -431,6 +563,15 @@ namespace
         }
         ui::state.wall = shots ? 0 : platform::now();
         screens::init(app, options);
+        phone::Page phonePage{};
+        static phone::FakeServices phoneServices(shots ? shots->demo : std::string());
+        if (shots && shots->screen.rfind("phone:", 0) == 0 && phone::parsePage(shots->screen.substr(6), phonePage))
+        {
+            g_phone = true;
+            g_phoneServices = &phoneServices;
+            phoneServices.theme = shots->theme == "light" ? "light" : "dark";
+            phone::init(phoneServices, phonePage, shots->clock);
+        }
 
         // the first frame is drawn before the window appears: it never flashes empty
         g_loop.lastTime = platform::now();

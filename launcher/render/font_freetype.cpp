@@ -7,7 +7,12 @@
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
 #include FT_TRUETYPE_TABLES_H
+#if defined(__ANDROID__)
+#include FT_MULTIPLE_MASTERS_H
+#include <sys/stat.h>
+#else
 #include <fontconfig/fontconfig.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -28,6 +33,7 @@ namespace render::raster
         };
         std::vector<LoadedFace> g_faces;
 
+#if !defined(__ANDROID__)
         bool generic(const char *family)
         {
             for (const char *g : {"sans-serif", "serif", "monospace", "sans", "mono"})
@@ -35,6 +41,7 @@ namespace render::raster
                     return true;
             return false;
         }
+#endif
 
         int addFace(FT_Face face)
         {
@@ -59,11 +66,13 @@ namespace render::raster
             error = "FreeType could not start";
             return false;
         }
+#if !defined(__ANDROID__)
         if (!FcInit())
         {
             error = "fontconfig could not read the system's fonts";
             return false;
         }
+#endif
         return true;
     }
 
@@ -79,6 +88,77 @@ namespace render::raster
 
     const char *backendName() { return "FreeType"; }
 
+#if defined(__ANDROID__)
+    // Android has no fontconfig for apps (the phone launcher): the system's own files in /system/fonts by family
+    // and weight. Android 11 has Roboto in fixed weights; newer ones (Android 17) a variable
+    // Roboto-Regular.ttf and Roboto Flex, whose weight (and Flex's width) are set through their variation axes.
+    namespace
+    {
+        constexpr const char *kFonts = "/system/fonts/";
+
+        bool exists(const std::string &path)
+        {
+            struct stat st{};
+            return ::stat(path.c_str(), &st) == 0;
+        }
+
+        // the font file at `weight` (and `width` in percent; 0: its default) when it has those axes
+        int open(const std::string &path, int weight, int width)
+        {
+            FT_Face ft = nullptr;
+            if (!exists(path) || FT_New_Face(g_library, path.c_str(), 0, &ft) != 0)
+                return -1;
+            FT_MM_Var *mm = nullptr;
+            if (FT_HAS_MULTIPLE_MASTERS(ft) && FT_Get_MM_Var(ft, &mm) == 0)
+            {
+                std::vector<FT_Fixed> coords(mm->num_axis);
+                for (FT_UInt i = 0; i < mm->num_axis; ++i)
+                {
+                    const FT_Var_Axis &a = mm->axis[i];
+                    FT_Fixed v = a.def;
+                    if (a.tag == FT_MAKE_TAG('w', 'g', 'h', 't'))
+                        v = std::clamp<FT_Fixed>(FT_Fixed(weight) << 16, a.minimum, a.maximum);
+                    else if (width > 0 && a.tag == FT_MAKE_TAG('w', 'd', 't', 'h'))
+                        v = std::clamp<FT_Fixed>(FT_Fixed(width) << 16, a.minimum, a.maximum);
+                    coords[i] = v;
+                }
+                FT_Set_Var_Design_Coordinates(ft, mm->num_axis, coords.data());
+                FT_Done_MM_Var(g_library, mm);
+            }
+            return addFace(ft);
+        }
+    }
+
+    int loadFace(const std::vector<FaceRequest> &candidates)
+    {
+        const std::string dir = kFonts;
+        for (const FaceRequest &request : candidates)
+        {
+            const int w = request.weight;
+            int face = -1;
+            if (strcasecmp(request.family, "Roboto") == 0 || strcasecmp(request.family, "sans-serif") == 0)
+            {
+                // a file of that weight (Android 11), else the variable Regular at that weight
+                const char *fixed = w >= 700 ? "Roboto-Bold.ttf" : w >= 500 ? "Roboto-Medium.ttf" : "Roboto-Regular.ttf";
+                face = open(dir + fixed, w, 0);
+                if (face < 0)
+                    face = open(dir + "Roboto-Regular.ttf", w, 0);
+            }
+            else if (strcasecmp(request.family, "Roboto Condensed") == 0)
+                face = open(dir + "RobotoFlex-Regular.ttf", w, 75); // only where Roboto Flex is (newer Androids)
+            else if (strcasecmp(request.family, "Droid Sans Mono") == 0 || strcasecmp(request.family, "monospace") == 0)
+                face = open(dir + "DroidSansMono.ttf", w, 0);
+            else if (strcasecmp(request.family, "Noto Sans Symbols") == 0)
+                for (const char *file : {"NotoSansSymbols-Regular-Subsetted.ttf", "NotoSansSymbols-Regular-Subsetted2.ttf",
+                                         "NotoSansSymbols-Regular.ttf"})
+                    if (face < 0)
+                        face = open(dir + file, w, 0);
+            if (face >= 0)
+                return face;
+        }
+        return -1;
+    }
+#else
     int loadFace(const std::vector<FaceRequest> &candidates)
     {
         for (const FaceRequest &request : candidates)
@@ -116,6 +196,7 @@ namespace render::raster
         }
         return -1;
     }
+#endif
 
     int loadFaceFile(const std::string &utf8Path)
     {

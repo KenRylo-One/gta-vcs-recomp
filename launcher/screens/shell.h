@@ -5,6 +5,7 @@
 #include "model/tasks.h"
 #include "render/draw.h"
 #include "render/font.h"
+#include "screens/backdrop.h"
 #include "screens/screens.h"
 #include "ui/theme.h"
 #include "ui/widgets.h"
@@ -147,7 +148,6 @@ namespace screens
     float windowScale();
 
     // ---- the parts (each in its own file) --------------------------------------------------------------------------
-    void drawBackdrop(Rect r, float hero, bool alive = false); // hero: 0..1, the scene of Home; alive: it moves
     float drawTitleBar(Rect r);              // returns its height
     void drawSetup(Rect r);
     void drawHome(Rect r);

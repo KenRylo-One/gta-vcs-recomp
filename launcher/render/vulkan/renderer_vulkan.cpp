@@ -59,6 +59,17 @@ namespace render
                                                             const VkAllocationCallbacks *, VkSurfaceKHR *);
         using PFN_CreateWaylandSurface = VkResult(VKAPI_PTR *)(VkInstance, const WaylandSurfaceCreateInfo *,
                                                                const VkAllocationCallbacks *, VkSurfaceKHR *);
+        // Android (the phone launcher): an ANativeWindow
+        struct AndroidSurfaceCreateInfo
+        {
+            VkStructureType sType;
+            const void *pNext;
+            VkFlags flags;
+            void *window;
+        };
+        constexpr VkStructureType kAndroidSurfaceCreateInfo = VkStructureType(1000008000);
+        using PFN_CreateAndroidSurface = VkResult(VKAPI_PTR *)(VkInstance, const AndroidSurfaceCreateInfo *,
+                                                               const VkAllocationCallbacks *, VkSurfaceKHR *);
 
 #define VK_GLOBAL_FUNCTIONS(X)                                                                                         \
     X(vkCreateInstance)                                                                                                \
@@ -162,6 +173,7 @@ namespace render
             VK_DEVICE_FUNCTIONS(VK_DECLARE)
             PFN_CreateXlibSurface vkCreateXlibSurfaceKHR = nullptr;
             PFN_CreateWaylandSurface vkCreateWaylandSurfaceKHR = nullptr;
+            PFN_CreateAndroidSurface vkCreateAndroidSurfaceKHR = nullptr;
         };
 #undef VK_DECLARE
         Api vk;
@@ -219,6 +231,7 @@ namespace render
             VkDeviceMemory offscreenMemory = VK_NULL_HANDLE;
             int width = 0, height = 0;
             bool swapchainStale = false;
+            bool transformMismatch = false; // the swapchain keeps the identity transform on a turned screen
 
             VkRenderPass renderPass = VK_NULL_HANDLE;
             VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -288,6 +301,8 @@ namespace render
                 reinterpret_cast<PFN_CreateXlibSurface>(vk.vkGetInstanceProcAddr(d.instance, "vkCreateXlibSurfaceKHR"));
             vk.vkCreateWaylandSurfaceKHR =
                 reinterpret_cast<PFN_CreateWaylandSurface>(vk.vkGetInstanceProcAddr(d.instance, "vkCreateWaylandSurfaceKHR"));
+            vk.vkCreateAndroidSurfaceKHR =
+                reinterpret_cast<PFN_CreateAndroidSurface>(vk.vkGetInstanceProcAddr(d.instance, "vkCreateAndroidSurfaceKHR"));
         }
 
         void loadDeviceFunctions()
@@ -324,8 +339,9 @@ namespace render
             std::vector<const char *> extensions, layers;
             if (d.window)
             {
-                const char *system = d.window->system == platform::NativeSurface::Wayland ? "VK_KHR_wayland_surface"
-                                                                                           : "VK_KHR_xlib_surface";
+                const char *system = d.window->system == platform::NativeSurface::Wayland   ? "VK_KHR_wayland_surface"
+                                     : d.window->system == platform::NativeSurface::Android ? "VK_KHR_android_surface"
+                                                                                            : "VK_KHR_xlib_surface";
                 for (const char *name : {"VK_KHR_surface", system})
                 {
                     if (!hasExtension(available, name))
@@ -392,6 +408,11 @@ namespace render
                 WaylandSurfaceCreateInfo info{VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, nullptr, 0,
                                               d.window->display, d.window->surface};
                 r = vk.vkCreateWaylandSurfaceKHR(d.instance, &info, nullptr, &d.surface);
+            }
+            else if (d.window->system == platform::NativeSurface::Android && vk.vkCreateAndroidSurfaceKHR)
+            {
+                AndroidSurfaceCreateInfo info{kAndroidSurfaceCreateInfo, nullptr, 0, d.window->surface};
+                r = vk.vkCreateAndroidSurfaceKHR(d.instance, &info, nullptr, &d.surface);
             }
             else if (d.window->system == platform::NativeSurface::X11 && vk.vkCreateXlibSurfaceKHR)
             {
@@ -723,6 +744,9 @@ namespace render
             info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                                     ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                     : caps.currentTransform;
+            // a turned phone screen (Android: currentTransform ROTATE_90): the system turns our upright pictures, and
+            // every present says SUBOPTIMAL - not a reason to remake the swapchain (it would be remade every frame)
+            d.transformMismatch = info.preTransform != caps.currentTransform;
             info.compositeAlpha = alpha;
             info.presentMode = d.presentMode;
             info.clipped = VK_TRUE;
@@ -1194,7 +1218,7 @@ namespace render
                     return;
                 r = vk.vkAcquireNextImageKHR(d.device, d.swapchain, kAcquireTimeout, f.acquired, VK_NULL_HANDLE, &d.imageIndex);
             }
-            if (r == VK_SUBOPTIMAL_KHR)
+            if (r == VK_SUBOPTIMAL_KHR && !d.transformMismatch)
                 d.swapchainStale = true; // drawn and shown this once; remade before the next
             else if (r == VK_ERROR_DEVICE_LOST)
             {
@@ -1312,7 +1336,7 @@ namespace render
             const VkResult r = vk.vkQueuePresentKHR(d.queue, &present);
             if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)
                 d.presentId = next;
-            if (r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_OUT_OF_DATE_KHR)
+            if ((r == VK_SUBOPTIMAL_KHR && !d.transformMismatch) || r == VK_ERROR_OUT_OF_DATE_KHR)
                 d.swapchainStale = true;
             else if (r == VK_ERROR_DEVICE_LOST || r == VK_ERROR_SURFACE_LOST_KHR)
                 d.loseDevice = true;

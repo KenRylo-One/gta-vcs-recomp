@@ -11,6 +11,7 @@ Standard library only.
     python launcher/make_icon.py --png DIR  also writes each size as DIR/launcher_<size>.png and DIR/game_<size>.png
     python launcher/make_icon.py --header OUT.h   only the X11 window icon (_NET_WM_ICON: 32, 64, 128 px as
                                             ARGB) as a C header - launcher/CMakeLists.txt runs it on Linux
+    python launcher/make_icon.py --android DIR   only the Android app icon (an adaptive icon: res/mipmap-*; tools/android.py)
     python launcher/make_icon.py --icns OUT.icns  only the macOS app icon (PNG entries 16 - 256 px) - the
                                             launcher's CMakeLists.txt runs it on macOS for VCSLauncher.app
 
@@ -216,9 +217,17 @@ def pixel(S, x, y):
     return colour
 
 
-def render(size, pixels_only=False, pal=DUSK):
-    S = Scene(size, pal)
+def render(size, pixels_only=False, pal=DUSK, adaptive=False):
+    """adaptive: Android's adaptive icon layer (108 dp, of which the middle 72 dp are shown inside the phone's own
+    mask): the scene square-cornered in the middle two thirds, its edges stretched over the outer ring."""
+    S = Scene(int(size * 2 / 3) if adaptive else size, pal)
+    if adaptive:
+        S.radius = 0.0
     n = 8 if size <= 64 else 3  # supersampling per side
+
+    def at(v):
+        return min(max(v * 1.5 - 0.25, 0.0), 0.9999) if adaptive else v
+
     rows = []
     for py in range(size):
         row = bytearray([0])  # PNG filter: none
@@ -227,7 +236,7 @@ def render(size, pixels_only=False, pal=DUSK):
             cover = 0
             for sy in range(n):
                 for sx in range(n):
-                    c = pixel(S, (px + (sx + 0.5) / n) / size, (py + (sy + 0.5) / n) / size)
+                    c = pixel(S, at((px + (sx + 0.5) / n) / size), at((py + (sy + 0.5) / n) / size))
                     if c is not None:
                         for i in range(3):
                             acc[i] += c[i]
@@ -279,7 +288,32 @@ def write_icns(path):
     os.replace(tmp, path)
 
 
+ANDROID_SIZES = {"xhdpi": 216, "xxxhdpi": 432}  # the 108 dp layer; Android scales the nearest for other densities
+
+
+def write_android_res(folder, sizes=None):
+    """The APK's icon (tools/android.py packs it): res/mipmap-anydpi-v26/ic_launcher.xml, an adaptive icon whose
+    background is the launcher's dusk scene (res/mipmap-<density>/ic_launcher_scene.png) and whose foreground is
+    empty - the same picture as VCSLauncher's, cut by the phone's own mask."""
+    for density, size in (sizes or ANDROID_SIZES).items():
+        out = os.path.join(folder, "mipmap-" + density)
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "ic_launcher_scene.png"), "wb") as f:
+            f.write(render(size, adaptive=True))
+    out = os.path.join(folder, "mipmap-anydpi-v26")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "ic_launcher.xml"), "w", encoding="utf-8", newline="\n") as f:
+        f.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                '    <background android:drawable="@mipmap/ic_launcher_scene" />\n'
+                '    <foreground android:drawable="@android:color/transparent" />\n'
+                '</adaptive-icon>\n')
+
+
 def main():
+    if "--android" in sys.argv:
+        write_android_res(sys.argv[sys.argv.index("--android") + 1])
+        return
     if "--icns" in sys.argv:
         write_icns(sys.argv[sys.argv.index("--icns") + 1])
         return

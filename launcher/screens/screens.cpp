@@ -682,10 +682,13 @@ namespace screens
                 // Setup opened from Home is done with once something runs: after it, Home (or Setup, if still needed)
                 shell.setupOpen = false;
                 shell.pinnedStep = -1;
+                // a sheet would cover the task's progress, Cancel and error (a quick task that fails takes the window
+                // too)
+                shell.sheet = Sheet::None;
             }
         }
         ui::animate(g_hero, shell.mode == Mode::Home ? 1.0f : 0.0f, 3.5f);
-        drawBackdrop(window, g_hero, !app.gameRunning);
+        drawBackdrop(window, g_hero, !app.gameRunning, shell.options.clock);
         Rect content = window;
         core::cutTop(content, drawTitleBar(window));
 

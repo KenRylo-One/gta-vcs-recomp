@@ -111,6 +111,7 @@ namespace platform
         {
             X11,     // display: Display*, window: the X window id
             Wayland, // display: wl_display*, surface: wl_surface*
+            Android, // surface: ANativeWindow* (the phone launcher)
         } system;
         void *display;
         void *surface;

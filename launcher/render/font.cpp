@@ -225,6 +225,14 @@ namespace render
                                               R{"system-ui", 600}});
         const int mono = raster::loadFace({R{"SF Mono", 400}, R{"Menlo", 400}, R{"Monaco", 400}});
         const int symbols = raster::loadFace({R{"Apple Symbols", 400}, R{"system-ui", 400}});
+#elif defined(__ANDROID__)
+        // the phone's own (font_freetype.cpp's Android table): Roboto, Roboto Flex narrowed for the headlines where the
+        // phone has it, Droid Sans Mono
+        const int ui = raster::loadFace({R{"Roboto", 400}});
+        const int uiSemi = raster::loadFace({R{"Roboto", 600}});
+        const int display = raster::loadFace({R{"Roboto Condensed", 650}, R{"Roboto", 700}});
+        const int mono = raster::loadFace({R{"Droid Sans Mono", 400}});
+        const int symbols = raster::loadFace({R{"Noto Sans Symbols", 400}});
 #else
         // what Linux desktops have: the first one installed (fontconfig falls back to the generic family last)
         const int ui = raster::loadFace({R{"Inter", 400}, R{"Cantarell", 400}, R{"Noto Sans", 400}, R{"Ubuntu", 400},

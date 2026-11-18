@@ -5,6 +5,9 @@
 # Its own window, renderer and UI (uppies' design). Windows: Win32, Direct3D 11, DirectWrite. Linux: X11 or Wayland,
 # Vulkan, FreeType + fontconfig - the system's libraries, nothing downloaded. macOS: Cocoa, Metal, Core Text. Layers, each using only those below it:
 # screens/ -> ui/ -> render/ -> platform/ -> core/; model/ is the state and the tools it runs.
+# Android (the phone launcher, docs/LAUNCHER.md "Android"): liblauncher.so in the game's APK - the shared layers, the
+# phone's screens (phone/) and an Android platform layer; FreeType downloaded at its pin (tools/deps.py), as an app has
+# no system FreeType. tools/android.py build builds it with the NDK.
 cmake_minimum_required(VERSION 3.21)
 project(vcs_launcher LANGUAGES C CXX)
 
@@ -15,16 +18,23 @@ set(VCS_LAUNCHER_SHADERS "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${VCS_LAUNCHER_SHADERS}")
 set(VCS_UI_HLSL "${CMAKE_CURRENT_SOURCE_DIR}/render/d3d11/ui.hlsl")
 
-set(VCS_LAUNCHER_COMMON
-    main.cpp
+# what the PC launcher and the phone launcher share: no model, no tools
+set(VCS_LAUNCHER_SHARED
     core/png.cpp
     render/draw.cpp
     render/font.cpp
     render/icons.cpp
     ui/ui.cpp
     ui/widgets.cpp
-    screens/screens.cpp
     screens/backdrop.cpp
+    phone/phone_model.cpp
+    phone/phone_screens.cpp
+)
+set(VCS_LAUNCHER_COMMON
+    ${VCS_LAUNCHER_SHARED}
+    main.cpp
+    phone/phone_services_fake.cpp # the PC's stand-in: --screen phone:<page>, --self-test
+    screens/screens.cpp
     screens/titlebar.cpp
     screens/setup.cpp
     screens/home.cpp
@@ -40,7 +50,65 @@ set(VCS_LAUNCHER_COMMON
     "${VCS_ROOT}/src/disc/disc_source.cpp" # .iso only here: no VCS_DISC_CHD, no libchdr (no third-party code)
 )
 
-if(WIN32)
+# the one ui.hlsl as SPIR-V for Vulkan 1.1 (tools/hlsl_spirv.py: the D3D registers' bindings): Linux and Android
+function(vcs_launcher_spirv glslang)
+    foreach(stage vs ps)
+        if(stage STREQUAL "vs")
+            set(_glsl_stage vert)
+        else()
+            set(_glsl_stage frag)
+        endif()
+        add_custom_command(
+            OUTPUT "${VCS_LAUNCHER_SHADERS}/ui_${stage}.spv.h"
+            COMMAND "${Python3_EXECUTABLE}" -I "${VCS_ROOT}/tools/hlsl_spirv.py" --glslang "${glslang}"
+                    --target-env vulkan1.1 --stage ${_glsl_stage} --entry ${stage}_main --name g_ui_${stage}_spv
+                    --out "${VCS_LAUNCHER_SHADERS}/ui_${stage}.spv.h" "${VCS_UI_HLSL}"
+            DEPENDS "${VCS_UI_HLSL}" "${VCS_ROOT}/tools/hlsl_spirv.py"
+            COMMENT "glslang ui.hlsl ${stage}_main"
+            VERBATIM)
+    endforeach()
+endfunction()
+
+if(ANDROID)
+    set(VCS_LAUNCHER_TARGET launcher)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(NOT VCS_GLSLANG)
+        message(FATAL_ERROR "VCS_GLSLANG not set: python tools/android.py build passes the host's glslang")
+    endif()
+    vcs_launcher_spirv("${VCS_GLSLANG}")
+
+    # FreeType for the text (render/font_freetype.cpp reads /system/fonts itself: no fontconfig); only what it needs
+    include(FetchContent)
+    foreach(_ft_off FT_DISABLE_ZLIB FT_DISABLE_BZIP2 FT_DISABLE_PNG FT_DISABLE_HARFBUZZ FT_DISABLE_BROTLI)
+        set(${_ft_off} ON CACHE BOOL "" FORCE)
+    endforeach()
+    set(BUILD_SHARED_LIBS OFF)
+    FetchContent_Declare(freetype
+        GIT_REPOSITORY https://gitlab.freedesktop.org/freetype/freetype.git
+        GIT_TAG VER-2-13-3
+        GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(freetype)
+
+    set(_glue "${ANDROID_NDK}/sources/android/native_app_glue")
+    add_library(launcher SHARED
+        ${VCS_LAUNCHER_SHARED}
+        phone/phone_android.cpp
+        platform/platform_android.cpp
+        render/font_freetype.cpp
+        render/vulkan/renderer_vulkan.cpp
+        "${_glue}/android_native_app_glue.c"
+        "${VCS_LAUNCHER_SHADERS}/ui_vs.spv.h"
+        "${VCS_LAUNCHER_SHADERS}/ui_ps.spv.h"
+    )
+    target_include_directories(launcher PRIVATE "${_glue}")
+    target_link_libraries(launcher PRIVATE freetype android log ${CMAKE_DL_LIBS})
+    target_compile_options(launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter
+                           -fvisibility=hidden)
+    # the glue's entry point is only reached from Java (NativeActivity): kept; 16 KB pages (Android 15+)
+    target_link_options(launcher PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384 -Wl,--gc-sections
+                        $<$<CONFIG:Release>:-s>)
+elseif(WIN32)
+    set(VCS_LAUNCHER_TARGET VCSLauncher)
     # the shader, compiled at build time into headers (no runtime compiler, shader errors are build errors): Windows'
     # own d3dcompiler_47.dll through tools/hlsl_dxbc.py, fxc's DXBC without the Windows SDK
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -73,6 +141,7 @@ if(WIN32)
         target_compile_definitions(VCSLauncher PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     endif()
 elseif(APPLE)
+    set(VCS_LAUNCHER_TARGET VCSLauncher)
     # macOS (docs/LAUNCHER.md "macOS"): Cocoa, Metal, Core Text - the system's frameworks, nothing downloaded.
     # VCSLauncher.app in the repository root. The shader is the one ui.hlsl as MSL (tools/hlsl_msl.py, the compilers
     # tools/shader_tools.py builds), compiled by the OS when the launcher starts.
@@ -128,6 +197,7 @@ elseif(APPLE)
     target_link_options(VCSLauncher PRIVATE $<$<CONFIG:Release>:-Wl,-dead_strip>)
     set_property(TARGET VCSLauncher PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 else()
+    set(VCS_LAUNCHER_TARGET VCSLauncher)
     # Linux. Everything comes from the distribution (python3 tools/build.py --check-deps lists the packages):
     # pkg-config modules for the window systems, fonts and D-Bus; Vulkan headers (the loader is opened at run time);
     # glslang for the shader; wayland-scanner for the Wayland protocols.
@@ -154,22 +224,7 @@ else()
                             "Ubuntu), glslang (Fedora / Arch) - docs/LINUX.md")
     endif()
 
-    # the one ui.hlsl, as SPIR-V for Vulkan 1.1 (tools/hlsl_spirv.py: the D3D registers' bindings)
-    foreach(stage vs ps)
-        if(stage STREQUAL "vs")
-            set(_glsl_stage vert)
-        else()
-            set(_glsl_stage frag)
-        endif()
-        add_custom_command(
-            OUTPUT "${VCS_LAUNCHER_SHADERS}/ui_${stage}.spv.h"
-            COMMAND "${Python3_EXECUTABLE}" -I "${VCS_ROOT}/tools/hlsl_spirv.py" --glslang "${VCS_GLSLANG}"
-                    --target-env vulkan1.1 --stage ${_glsl_stage} --entry ${stage}_main --name g_ui_${stage}_spv
-                    --out "${VCS_LAUNCHER_SHADERS}/ui_${stage}.spv.h" "${VCS_UI_HLSL}"
-            DEPENDS "${VCS_UI_HLSL}" "${VCS_ROOT}/tools/hlsl_spirv.py"
-            COMMENT "glslang ui.hlsl ${stage}_main"
-            VERBATIM)
-    endforeach()
+    vcs_launcher_spirv("${VCS_GLSLANG}")
 
     # the X11 window icon, drawn by make_icon.py (Wayland's comes from the .desktop entry: the app id)
     add_custom_command(
@@ -262,15 +317,18 @@ string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" _vcs_version_numbers "${VCS
 if(NOT _vcs_version_numbers)
     message(FATAL_ERROR "VERSION must start with major.minor.patch (it holds '${VCS_VERSION}')")
 endif()
-target_compile_definitions(VCSLauncher PRIVATE VCS_VERSION_MAJOR=${CMAKE_MATCH_1} VCS_VERSION_MINOR=${CMAKE_MATCH_2}
+target_compile_definitions(${VCS_LAUNCHER_TARGET} PRIVATE VCS_VERSION_MAJOR=${CMAKE_MATCH_1} VCS_VERSION_MINOR=${CMAKE_MATCH_2}
                            VCS_VERSION_PATCH=${CMAKE_MATCH_3})
 # the text from a header: a quoted define on the command line loses its quotes in llvm-windres (llvm-mingw)
 file(CONFIGURE OUTPUT "${VCS_LAUNCHER_SHADERS}/launcher_version.h" CONTENT "#define VCS_VERSION_TEXT \"${VCS_VERSION}\"
 ")
 
-target_include_directories(VCSLauncher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${VCS_ROOT}/src" "${VCS_LAUNCHER_SHADERS}")
-# next to tools/ and the source, where a release has it (the launcher finds the repository from its own folder)
-set_target_properties(VCSLauncher PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VCS_ROOT}")
+target_include_directories(${VCS_LAUNCHER_TARGET} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${VCS_ROOT}/src" "${VCS_LAUNCHER_SHADERS}")
+# next to tools/ and the source, where a release has it (the launcher finds the repository from its own folder); the
+# phone's library stays in its tree (tools/android.py packs it)
+if(NOT ANDROID)
+    set_target_properties(VCSLauncher PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${VCS_ROOT}")
+endif()
 if(APPLE)
     set(VCS_VERSION_SHORT "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}.${CMAKE_MATCH_3}")
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in" "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)

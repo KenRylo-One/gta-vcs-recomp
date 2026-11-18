@@ -5,9 +5,12 @@
 // and the sun's reflection shimmers - at 30 frames a second (15 when the window isn't focused), slow enough to cost
 // almost nothing; standing still with reduce motion on. Every other screen draws once and sleeps. (A later option: art
 // from the player's own disc in this slot - docs/LAUNCHER.md.)
-#include "shell.h"
+#include "backdrop.h"
 
 #include "platform/platform.h"
+#include "render/draw.h"
+#include "ui/theme.h"
+#include "ui/ui.h"
 
 #include <cmath>
 #include <cstdint>
@@ -15,7 +18,10 @@
 namespace screens
 {
     using namespace render;
+    using core::Color;
+    using core::Rect;
     using core::mix;
+    using ui::px;
     using core::withAlpha;
 
     namespace
@@ -400,7 +406,7 @@ namespace screens
         }
     }
 
-    void drawBackdrop(Rect r, float hero, bool alive)
+    void drawBackdrop(Rect r, float hero, bool alive, double clockOffset)
     {
         Scene S;
         S.w = r.w;
@@ -408,7 +414,7 @@ namespace screens
         S.s = std::min(r.w, r.h);
         S.horizon = std::round(r.h * 0.70f);
         // the ambient clock: real time (a still frame with reduce motion on)
-        S.t = ui::state.motion > 0 ? float(std::fmod(ui::state.wall + shell.options.clock, 3600.0)) : 20.0f;
+        S.t = ui::state.motion > 0 ? float(std::fmod(ui::state.wall + clockOffset, 3600.0)) : 20.0f;
 
         sky(S, hero);
         if (hero <= 0.01f)

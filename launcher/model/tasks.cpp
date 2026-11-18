@@ -125,6 +125,7 @@ namespace launcher
                                 "for Windows\"."}},
             {"reboot_needed", {"Restart Windows to finish", "The installer needs a restart before the tools work."}},
             {"python_failed", {"A tool could not run", "Python stopped with an error: open the log."}},
+            {"no_card", {"No saves yet", "The game has not saved anything on that memory card yet."}},
             {"git_checkout", {"This is a git checkout", "Update it with git pull, then build again."}},
             {"build_dir_refused", {"That folder can't be used", "Choose another folder for the build."}},
             {"network", {"No connection", "Check the internet connection and try again."}},
