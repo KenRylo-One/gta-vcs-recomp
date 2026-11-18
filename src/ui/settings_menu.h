@@ -12,6 +12,7 @@ namespace ui
     void openSettingsMenu(const std::string &page);
     void closeSettingsMenu();
     void scrollSettingsMenu(float fraction); // the page's rows scrolled to 0 (top) .. 1 (bottom)
+    void toggleSettingsMenu(); // as its key: the touch pad's MENU icon (game/vcs_touch.h), main thread
 
     // Main thread, once per host frame inside the Dear ImGui frame (the runtime's debug-UI draw callback).
     void drawSettingsMenu();

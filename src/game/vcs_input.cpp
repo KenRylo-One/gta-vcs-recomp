@@ -10,10 +10,12 @@
 #include "game/vcs_carcam.h"
 #include "game/vcs_freecam.h"
 #include "game/vcs_frontend.h"
+#include "game/vcs_touch.h"
 #include "platform/platform.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_audio_out.h"
 #include "runtime/ps2_control.h"
+#include "runtime/ps2_iop_native.h"
 #include "runtime/ps2_pad.h"
 #include "settings/settings.h"
 
@@ -443,6 +445,42 @@ namespace vcs::input
                     ly *= m.walk / mag;
                 }
             }
+            // the touch pad (game/vcs_touch.h): its buttons, and its sticks where a finger holds them; nothing while a menu
+            // has the input (touch::current is empty then)
+            bool touchUsed = false;
+            if (!freeCamera && physical)
+            {
+                const touch::Pad t = touch::current();
+                buttons |= t.buttons;
+                if (t.lx != 0.0f || t.ly != 0.0f)
+                {
+                    lx = t.lx;
+                    ly = t.ly;
+                }
+                if (t.rx != 0.0f || t.ry != 0.0f)
+                {
+                    rx = t.rx * (m.invertX ? -1.0f : 1.0f) * m.cameraScale;
+                    ry = t.ry * (m.invertY ? -1.0f : 1.0f) * m.cameraScale;
+                }
+                touchUsed = t.buttons || t.lx != 0.0f || t.ly != 0.0f || t.rx != 0.0f || t.ry != 0.0f;
+                if (touchUsed && touch::logOn())
+                {
+                    static auto last = std::chrono::steady_clock::now();
+                    if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(500))
+                    {
+                        last = std::chrono::steady_clock::now();
+                        std::fprintf(stderr, "[touch] the game reads buttons %04x move %.2f,%.2f camera %.2f,%.2f\n", buttons, lx, ly, rx, ry);
+                    }
+                }
+            }
+            // a gamepad (or, on a PC, the keyboard - Android's Back comes as Escape) hides the touch pad in Auto
+#if defined(__ANDROID__)
+            if (padUsed)
+#else
+            if (padUsed || keysUsed)
+#endif
+                touch::noteOtherDevice();
+
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
             // what the player presses meanwhile takes over
             buttons |= frontend::padButtons(buttons, lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f, blocked);
@@ -729,8 +767,15 @@ namespace vcs::input
             if (!blocked)
                 for (int k : {KEY_ENTER, KEY_KP_ENTER, KEY_ESCAPE, KEY_MOUSE_LEFT, KEY_MOUSE_RIGHT})
                     keysUsed = keysUsed || ps2control::keyDown(k);
-            if (padUsed != keysUsed) // both at once: as it was
-                g_lastDevice.store(static_cast<int>(padUsed ? Device::Gamepad : Device::Keyboard), std::memory_order_relaxed);
+#if defined(__ANDROID__)
+            // Android's Back comes as Escape: not a keyboard in use (the prompts keep the touch pad's / gamepad's symbols)
+            if (keysUsed && ps2control::keyDown(KEY_ESCAPE))
+                keysUsed = false;
+#endif
+            // the touch pad's buttons are a PS2 controller's: the prompts show its symbols, as for a gamepad
+            const bool padLike = padUsed || touchUsed;
+            if (padLike != keysUsed) // both at once: as it was
+                g_lastDevice.store(static_cast<int>(padLike ? Device::Gamepad : Device::Keyboard), std::memory_order_relaxed);
 
             const uint16_t word = static_cast<uint16_t>(~buttons);
             data[2] = static_cast<uint8_t>(word & 0xFF);
@@ -1168,9 +1213,10 @@ namespace vcs::input
         setMouseCaptured(((g_enabled && camera) || freecam::flying()) && !menuOpen && !frontend::open() && ps2control::physicalInputOn());
         frontend::onHostFrame();
 
-        // the window in the background (Game > In the background): a hidden test run never is
-        const bool behind = !ps2control::hiddenMode() && !windowFocused();
-        const int mode = settings::value("game.background");
+        // the window in the background (Game > In the background): a hidden test run never is. An app in the background
+        // (Android) is muted and paused whatever the setting: it has no window to go on in (holdInBackground)
+        const bool behind = (!ps2control::hiddenMode() && !windowFocused()) || appInBackground();
+        const int mode = appInBackground() ? 2 : settings::value("game.background");
         ps2AudioSetMuted(behind && mode >= 1);
         const bool pause = behind && mode == 2;
         if (pause != g_backgroundPause.exchange(pause))
@@ -1183,8 +1229,25 @@ namespace vcs::input
 
     void holdInBackground(PS2Runtime *runtime)
     {
-        while (g_backgroundPause.load(std::memory_order_relaxed) && !runtime->isStopRequested())
+        // appInBackground straight from the platform: on Android the main thread, which sets g_backgroundPause in
+        // onHostFrame, is stopped inside SDL's pump while the app is paused - the game thread must not wait for it
+        static std::chrono::steady_clock::time_point lastFrame{}; // the game frame before (the hold's line)
+        const auto frameStart = lastFrame;
+        lastFrame = std::chrono::steady_clock::now();
+        if (!appInBackground() && !g_backgroundPause.load(std::memory_order_relaxed))
+            return;
+        const auto start = std::chrono::steady_clock::now();
+        const bool app = appInBackground();
+        if (app)
+            std::fprintf(stderr, "[input] app in the background: the game thread waits (its last frame took %.0f ms)\n",
+                         frameStart.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(start - frameStart).count() : 0.0);
+        while ((appInBackground() || g_backgroundPause.load(std::memory_order_relaxed)) && !runtime->isStopRequested())
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // the time away was a pause: IOP time (the SPU2's clock) must not catch up with it, or the sound lags
+        ps2_iop_native::resyncClock();
+        if (app)
+            std::fprintf(stderr, "[input] app in front: the game thread goes on after %.1f s\n",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
 
     void stopVibration() { gamepadRumble(0.0f, 0.0f); }

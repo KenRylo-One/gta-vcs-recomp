@@ -17,6 +17,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ui
@@ -117,6 +118,7 @@ namespace ui
         {
             settings::refresh();
             g_open = true;
+            std::fprintf(stderr, "[ui] settings menu open\n"); // checks (android.py touch-check)
             g_focusWindow = true;
             g_capturing.clear();
             g_confirming.clear();
@@ -129,6 +131,7 @@ namespace ui
         void close()
         {
             g_open = false;
+            std::fprintf(stderr, "[ui] settings menu closed\n");
             g_releaseWait = true; // the game would otherwise see Escape / B / Start held
             g_capturing.clear();
             ImGui::GetIO().ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
@@ -343,6 +346,13 @@ namespace ui
 
     bool settingsMenuOpen() { return g_open; }
 
+    namespace
+    {
+        bool g_toggleRequest = false; // toggleSettingsMenu, taken by the next drawSettingsMenu
+    }
+
+    void toggleSettingsMenu() { g_toggleRequest = true; }
+
     void openSettingsMenu(const std::string &page)
     {
         const std::vector<std::string> pages = settings::pages();
@@ -378,10 +388,12 @@ namespace ui
         // blocked while the menu is open, so ps2control::keyPressed alone would not close it)
         const int key = settings::value("controls.menu_key");
         const bool menuKey = g_capturing.empty() && (platform::keyPressed(key) || ps2control::keyPressed(key));
-        if (menuKey || chordPressed)
+        const bool requested = std::exchange(g_toggleRequest, false) && g_capturing.empty();
+        if (menuKey || chordPressed || requested)
             g_open ? close() : open();
         else if (g_open && g_capturing.empty() && !g_popupWasOpen &&
-                 (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+                 (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                  ImGui::IsKeyPressed(ImGuiKey_AppBack, false))) // AppBack: Android's Back
             close();
 
         if (g_releaseWait && !anyInputHeld())

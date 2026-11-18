@@ -12,6 +12,12 @@ namespace ui
     void drawTrainerMenu();
     bool trainerMenuOpen();
     bool trainerMenuBlocksInput(); // open, or its keys still held after closing
+    void toggleTrainerMenu(); // as its key: the touch pad's TRAINER icon (game/vcs_touch.h), main thread
+
+    // The list scrolled to `wantTop` (a drag, a page of the arrows): the top row clamped to the list, the selection
+    // kept inside the `visible` rows shown. Pure - VCS_SELFTEST checks it (the arrows moved the
+    // selection only, a drag ran the highlight against the finger).
+    void trainerScroll(int &top, int &selected, int wantTop, int visible, int count);
     // Before drawTrainerMenu, on a frame the screenshot key captures: the notices of earlier shots stay out of it.
     void hideScreenshotNotices();
 }

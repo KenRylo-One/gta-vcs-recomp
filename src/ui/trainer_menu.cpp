@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
+#include <utility>
 #include <functional>
 #include <string>
 #include <vector>
@@ -142,6 +144,121 @@ namespace ui
                         padPressed[GAMEPAD_SOUTH];
             in.back = pressedKey(KEY_BACKSPACE) || pressedKey(KEY_KP_0) || pressedKey(KEY_ESCAPE) || padPressed[GAMEPAD_EAST];
             return in;
+        }
+
+#if defined(__ANDROID__)
+        constexpr bool kTouchUi = true;   // a finger's targets: a taller arrows strip, its halves for up / down
+        constexpr float kArrowsH = 36.0f; // the arrows strip's height (before the panel's scale)
+#else
+        constexpr bool kTouchUi = false;
+        constexpr float kArrowsH = 14.0f;
+#endif
+
+        // Where the last frame drew the panel: taps and clicks land on it (pointerInput). A phone has no keys for the
+        // trainer - its touches reach ImGui as clicks (game/vcs_touch.h).
+        struct HitMap
+        {
+            bool valid = false;
+            float x = 0.0f, w = 0.0f, rowH = 0.0f;
+            float headY0 = 0.0f, headY1 = 0.0f, arrowsY0 = -1.0f, arrowsY1 = -1.0f;
+            int top = 0, end = 0;
+            std::vector<float> rowY; // the visible rows' tops, from `top`
+        };
+        HitMap g_hit;
+        bool g_panelLogged = false; // the panel's place logged since it opened (drawPanel)
+
+        struct Drag // a press on a row, until it is let go (pointerInput)
+        {
+            bool active = false, moved = false;
+            float startY = 0.0f;
+            int startTop = 0, row = 0;
+            float fx = 0.0f;           // where across the row it was pressed (0..1)
+            size_t depth = 0;          // the page it began on: a key or Back changing it cancels the gesture
+            int page = 0;
+        };
+        Drag g_drag;
+
+        // A tap or a click on last frame's panel (g_hit): a row selects it and applies it - on a row with a value its
+        // right quarter steps forward, the quarter before it back; "<" goes back, "X" closes; the arrows' strip turns a
+        // page; the mouse wheel moves the selection.
+        void pointerInput(Input &in, Level &level, const std::vector<Row> &rows, bool &closeNow)
+        {
+            const int n = static_cast<int>(rows.size());
+            const ImGuiIO &io = ImGui::GetIO();
+            // a captured mouse (the camera) points at nothing; an ImGui window over the panel (F3) has the click
+            if (!g_hit.valid || !n || platform::mouseCaptured() || io.WantCaptureMouse)
+            {
+                g_drag.active = false; // no stale tap later
+                return;
+            }
+            if (io.MouseWheel > 0.0f)
+                in.up = true;
+            else if (io.MouseWheel < 0.0f)
+                in.down = true;
+            const ImVec2 p = io.MousePos;
+            const int visible = std::max(1, g_hit.end - g_hit.top);
+            // a press on a row starts a gesture: dragged, the list moves with the finger (a row per row height, the
+            // selection kept in view); let go without moving, the row is applied (as a tap)
+            if (g_drag.active && (g_stack.size() != g_drag.depth || g_stack.back().page != g_drag.page))
+                g_drag.active = false; // a key or Back changed the page under the finger
+            if (g_drag.active)
+            {
+                const float dy = p.y - g_drag.startY;
+                if (std::fabs(dy) > g_hit.rowH * 0.35f)
+                    g_drag.moved = true;
+                if (g_drag.moved)
+                    trainerScroll(level.top, level.selected, g_drag.startTop - static_cast<int>(std::lround(dy / g_hit.rowH)),
+                                  visible, n);
+                if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) || !ImGui::IsMouseDown(ImGuiMouseButton_Left))
+                {
+                    g_drag.active = false;
+                    if (!g_drag.moved && g_drag.row < n)
+                    {
+                        level.selected = g_drag.row;
+                        const Row &r = rows[g_drag.row];
+                        if (r.change && g_drag.fx > 0.75f)
+                            in.right = true;
+                        else if (r.change && g_drag.fx > 0.5f)
+                            in.left = true;
+                        else if (r.select)
+                            in.select = true;
+                        else if (r.change)
+                            in.right = true;
+                    }
+                }
+                return;
+            }
+            if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                return;
+            if (p.x < g_hit.x || p.x > g_hit.x + g_hit.w)
+                return;
+            const float head = g_hit.headY1 - g_hit.headY0;
+            if (p.y >= g_hit.headY0 && p.y < g_hit.headY1)
+            {
+                if (p.x < g_hit.x + head)
+                    in.back = true;
+                else if (p.x > g_hit.x + g_hit.w - head)
+                    closeNow = true;
+                return;
+            }
+            if (p.y >= g_hit.arrowsY0 && p.y < g_hit.arrowsY1)
+            {
+                // a page: the list's top moves by the rows shown, the selection stays in view
+                trainerScroll(level.top, level.selected, level.top + (p.x < g_hit.x + g_hit.w * 0.5f ? -visible : visible),
+                              visible, n);
+                return;
+            }
+            for (size_t k = 0; k < g_hit.rowY.size(); ++k)
+                if (p.y >= g_hit.rowY[k] && p.y < g_hit.rowY[k] + g_hit.rowH)
+                {
+                    const int i = g_hit.top + static_cast<int>(k);
+                    if (i >= n)
+                        return;
+                    // applied on release, if the finger did not move and the page is still this one
+                    g_drag = {true, false, p.y, level.top, i, (p.x - g_hit.x) / g_hit.w, g_stack.size(),
+                              static_cast<int>(g_stack.back().page)};
+                    return;
+                }
         }
 
         bool anyInputHeld()
@@ -369,12 +486,15 @@ namespace ui
         void open()
         {
             g_open = true;
+            std::fprintf(stderr, "[ui] trainer open\n");
+            g_panelLogged = false;
             g_hour = tr::clockHour();
         }
 
         void close()
         {
             g_open = false;
+            std::fprintf(stderr, "[ui] trainer closed\n");
             g_releaseWait = true; // the game would otherwise see the keys that closed the menu held
         }
 
@@ -425,14 +545,28 @@ namespace ui
             const float x = vp->Pos.x + 36.0f * s;
             float y = vp->Pos.y + 48.0f * s;
             const ImU32 pink = rgba(255, 70, 170), violet = rgba(110, 40, 210), cyan = rgba(60, 220, 240);
+            g_hit = {};
+            g_hit.valid = true;
+            g_hit.x = x;
+            g_hit.w = w;
 
-            // header: the Vice City sunset
+            // header: the Vice City sunset, with "<" (back) and "X" (close) for a tap or a click
             const float headerH = 66.0f * s;
             dl->AddRectFilledMultiColor(ImVec2(x, y), ImVec2(x + w, y + headerH), pink, violet, violet, pink);
             const std::string title = "VCS TRAINER";
             const float titleSize = 34.0f * s;
             const ImVec2 ts = textSize(titleSize, title.c_str());
             text(dl, titleSize, ImVec2(x + (w - ts.x) * 0.5f, y + (headerH - ts.y) * 0.5f), rgba(255, 255, 255), title, true);
+            const ImVec2 bs = textSize(titleSize, "<"), xs = textSize(titleSize, "X");
+            text(dl, titleSize, ImVec2(x + (headerH - bs.x) * 0.5f, y + (headerH - bs.y) * 0.5f), rgba(255, 255, 255), "<", true);
+            text(dl, titleSize, ImVec2(x + w - (headerH + xs.x) * 0.5f, y + (headerH - xs.y) * 0.5f), rgba(255, 255, 255), "X", true);
+            g_hit.headY0 = y;
+            g_hit.headY1 = y + headerH;
+            if (!g_panelLogged) // once per opening: android.py touch-check taps the header's X from it
+            {
+                g_panelLogged = true;
+                std::fprintf(stderr, "[ui] trainer panel %.0f,%.0f width %.0f header %.0f\n", x, y, w, headerH);
+            }
             y += headerH;
 
             // the path and the position in the list
@@ -455,14 +589,18 @@ namespace ui
             const float hs = 15.0f * s, wrapW = w - 2.0f * padX, ks = 13.0f * s;
             const std::string &help = rows.empty() ? std::string() : rows[level.selected].help;
             const float helpH = help.empty() ? 0.0f : textSize(hs, help.c_str(), wrapW).y + 20.0f * s;
-            const float below = 20.0f * s + helpH + ks + 10.0f * s + 12.0f * s; // arrows, help, keys, margin
+            const float below = (kArrowsH + 6.0f) * s + helpH + ks + 10.0f * s + 12.0f * s; // arrows, help, keys, margin
             const int visible = std::clamp(static_cast<int>((vp->Pos.y + vp->Size.y - y - below) / rowH), 4, 12);
             level.top = std::clamp(level.top, std::max(0, level.selected - visible + 1), std::max(0, level.selected));
             level.top = std::clamp(level.top, 0, std::max(0, static_cast<int>(rows.size()) - visible));
             const int end = std::min(static_cast<int>(rows.size()), level.top + visible);
+            g_hit.top = level.top;
+            g_hit.end = end;
+            g_hit.rowH = rowH;
             for (int i = level.top; i < end; ++i)
             {
                 const Row &r = rows[i];
+                g_hit.rowY.push_back(y);
                 const bool sel = i == level.selected;
                 dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + rowH), sel ? rgba(245, 245, 245, 0.97f) : rgba(8, 6, 14, 0.78f));
                 if (sel)
@@ -487,14 +625,30 @@ namespace ui
             // more above / below
             if (level.top > 0 || end < static_cast<int>(rows.size()))
             {
-                const float ah = 14.0f * s;
+                const float ah = kArrowsH * s;
+                g_hit.arrowsY0 = y;
+                g_hit.arrowsY1 = y + ah + 6.0f * s;
                 dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + ah + 6.0f * s), rgba(0, 0, 0, 0.9f));
-                const float cx = x + w * 0.5f, cy = y + 3.0f * s;
                 const ImU32 on = rgba(240, 240, 240), off = rgba(90, 90, 90);
-                dl->AddTriangleFilled(ImVec2(cx - 18.0f * s, cy + ah * 0.5f), ImVec2(cx - 10.0f * s, cy), ImVec2(cx - 2.0f * s, cy + ah * 0.5f),
-                                      level.top > 0 ? on : off);
-                dl->AddTriangleFilled(ImVec2(cx + 2.0f * s, cy + ah * 0.5f - 2.0f * s), ImVec2(cx + 18.0f * s, cy + ah * 0.5f - 2.0f * s),
-                                      ImVec2(cx + 10.0f * s, cy + ah), end < static_cast<int>(rows.size()) ? on : off);
+                if (kTouchUi)
+                {
+                    // a finger's targets: the left half scrolls up, the right half down, each with a big triangle
+                    const float cy = y + 3.0f * s + ah * 0.5f, k = ah * 0.4f;
+                    const float ux = x + w * 0.25f, dx = x + w * 0.75f;
+                    dl->AddLine(ImVec2(x + w * 0.5f, y + 4.0f * s), ImVec2(x + w * 0.5f, y + ah + 2.0f * s), rgba(60, 60, 70), 1.5f * s);
+                    dl->AddTriangleFilled(ImVec2(ux - k * 1.3f, cy + k * 0.7f), ImVec2(ux, cy - k * 0.7f), ImVec2(ux + k * 1.3f, cy + k * 0.7f),
+                                          level.top > 0 ? on : off);
+                    dl->AddTriangleFilled(ImVec2(dx - k * 1.3f, cy - k * 0.7f), ImVec2(dx + k * 1.3f, cy - k * 0.7f), ImVec2(dx, cy + k * 0.7f),
+                                          end < static_cast<int>(rows.size()) ? on : off);
+                }
+                else
+                {
+                    const float cx = x + w * 0.5f, cy = y + 3.0f * s;
+                    dl->AddTriangleFilled(ImVec2(cx - 18.0f * s, cy + ah * 0.5f), ImVec2(cx - 10.0f * s, cy), ImVec2(cx - 2.0f * s, cy + ah * 0.5f),
+                                          level.top > 0 ? on : off);
+                    dl->AddTriangleFilled(ImVec2(cx + 2.0f * s, cy + ah * 0.5f - 2.0f * s), ImVec2(cx + 18.0f * s, cy + ah * 0.5f - 2.0f * s),
+                                          ImVec2(cx + 10.0f * s, cy + ah), end < static_cast<int>(rows.size()) ? on : off);
+                }
                 y += ah + 6.0f * s;
             }
 
@@ -508,7 +662,11 @@ namespace ui
                 dl->AddText(ImGui::GetFont(), hs, ImVec2(x + padX, y + 8.0f * s), rgba(225, 225, 225), help.c_str(), nullptr, wrapW);
                 y += h;
             }
+#if defined(__ANDROID__)
+            const std::string keys = "Tap: apply   edge: change   drag: scroll";
+#else
             const std::string keys = "Up/Down: select   Left/Right: change   Enter: apply   Backspace: back";
+#endif
             dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + ks + 10.0f * s), rgba(0, 0, 0, 0.7f));
             text(dl, ks, ImVec2(x + padX, y + 5.0f * s), rgba(170, 170, 180), keys);
         }
@@ -517,6 +675,20 @@ namespace ui
     bool trainerMenuOpen() { return g_open; }
     bool trainerMenuBlocksInput() { return g_open || g_releaseWait; }
     void hideScreenshotNotices() { g_hideShotNotices = true; }
+
+    namespace
+    {
+        bool g_toggleRequest = false; // toggleTrainerMenu, taken by the next drawTrainerMenu
+    }
+
+    void toggleTrainerMenu() { g_toggleRequest = true; }
+
+    void trainerScroll(int &top, int &selected, int wantTop, int visible, int count)
+    {
+        visible = std::max(1, visible);
+        top = std::clamp(wantTop, 0, std::max(0, count - visible));
+        selected = std::clamp(selected, top, std::max(top, std::min(count - 1, top + visible - 1)));
+    }
 
     void drawTrainerMenu()
     {
@@ -530,12 +702,14 @@ namespace ui
         g_camChordWasDown = camChord;
         if (!settingsMenuOpen() && (pressedKey(settings::value("controls.freecam_key")) || camChordPressed))
             tr::setToggle(tr::FreeCamera, !tr::toggle(tr::FreeCamera));
+        // taken every frame: a TRAINER tap while the settings menu is open must not open the trainer once it closes
+        const bool requested = std::exchange(g_toggleRequest, false);
         if (settingsMenuOpen()) // one menu at a time
         {
             if (g_open)
                 close();
         }
-        else if (pressedKey(key) || chordPressed)
+        else if (pressedKey(key) || chordPressed || requested)
             g_open ? close() : open();
 
         if (g_releaseWait && !anyInputHeld())
@@ -545,13 +719,24 @@ namespace ui
         const float s = std::clamp(vp->Size.y / 720.0f, 0.75f, 4.0f);
         drawNotices(vp, s);
         if (!g_open)
+        {
+            g_hit.valid = false; // no panel: a tap is not the trainer's
+            g_drag.active = false;
             return;
+        }
 
         Level &level = g_stack.back();
         std::vector<Row> rows = buildPage(level.page);
         const int n = static_cast<int>(rows.size());
         level.selected = n ? std::clamp(level.selected, 0, n - 1) : 0;
-        const Input in = readInput();
+        Input in = readInput();
+        bool closeNow = false;
+        pointerInput(in, level, rows, closeNow); // taps (a phone's only way) and clicks
+        if (closeNow)
+        {
+            close();
+            return;
+        }
         if (n)
         {
             if (in.up)
@@ -577,6 +762,10 @@ namespace ui
         Level &shown = g_stack.back();
         const std::vector<Row> now = buildPage(shown.page);
         shown.selected = now.empty() ? 0 : std::clamp(shown.selected, 0, static_cast<int>(now.size()) - 1);
+#if defined(__ANDROID__)
+        drawPanel(vp, s * 1.6f, now, shown); // rows a finger can hit (about 7 mm on a phone)
+#else
         drawPanel(vp, s, now, shown);
+#endif
     }
 }
