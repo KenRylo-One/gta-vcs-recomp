@@ -64,7 +64,9 @@ APPIMAGE_RUNTIME = ("https://github.com/AppImage/type2-runtime/releases/download
 GLIBC_FLOOR = (2, 35)  # Ubuntu 22.04; Debian 12 has 2.36
 CACHE = os.path.join(DIST, "cache")
 FORBIDDEN_DIRS = ("generated/", "build/", "ghidra/project/", "ghidra/export/", "mc0/", "mc1/")
-FORBIDDEN_NAME = re.compile(r"(?i)(\.iso|\.gzf|\.chd|\.cso|\.cue)$|(^|/)(SLUS|SLES|SCUS|SLPM|SLPS)_\d{3}\.\d{2}")
+FORBIDDEN_NAME = re.compile(r"(?i)(\.iso|\.gzf|\.chd|\.cso|\.cue)$|(^|/)(SLUS|SLES|SCUS|SLPM|SLPS)_\d{3}\.\d{2}"
+                            # the Android build: its packages, the compiled game inside them, signing keys
+                            r"|(\.apk|\.aab|\.apks|\.xapk|\.dex|\.keystore|\.jks|\.p12)$|(^|/)libmain\.so$")
 
 
 def git(*args, **kw):

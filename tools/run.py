@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--visible", action="store_true", help="the default: the window shown")
     ap.add_argument("--control", action="store_true", help="control channel on (tools/gamectl.py) with the window shown")
     a = ap.parse_args()
+    tc.local_only("run.py")
 
     if not os.path.isfile(tc.VCS_EXE):
         tc.fail("not built yet: python tools/build.py --recompile")

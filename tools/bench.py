@@ -8,7 +8,7 @@ busiest standing spots of the world tour (tools/tour.py: most game time / draws)
 measured over ~8 s (4 perf readings); last an AI-driven car (rig autodrive) from the first city spot - the route is
 the AI's, so that one varies more between runs. Prints a table (game fps, game / worker / GS stage / render ms, draws) and writes
 OUT/bench.json (OUT defaults to build/bench/<name>). VCS_EXE=<path> runs another build (tools/run.py), e.g. the
-instrumented one during tools/build.py --opt pgo. Extra ENV=VAL pairs go to the game (VCS_FPS defaults to --fps).
+instrumented one during tools/build.py --opt pgo. VCS_TARGET=android[:serial] runs it on a phone (docs/ANDROID.md "Speed and memory"). Extra ENV=VAL pairs go to the game (VCS_FPS defaults to --fps).
 """
 import argparse
 import json
@@ -59,8 +59,9 @@ def run(out, fps, name, extra_env, settle=6.0):
     have_save = os.path.isdir(os.path.join(save, "mc0"))
     if not have_save:
         print("[bench] no %s: starting a new game instead" % os.path.relpath(save, ROOT))
+    phone = rig.on_phone()  # VCS_TARGET=android: the phone's own folder (nothing is read from it)
     g = rig.Game.start(save=save if have_save else None, name=name, port=47660,
-                       data_dir=os.path.join(ROOT, "build", "bench", "data_" + name), env=env)
+                       data_dir=None if phone else os.path.join(ROOT, "build", "bench", "data_" + name), env=env)
     results = {}
     try:
         if have_save:

@@ -122,6 +122,12 @@ class Scm:
         return cls.op(cls.TERMINATE)
 
 
+
+def on_phone():
+    """VCS_TARGET=android[:serial]: Game.start runs the game on a phone (tools that keep a PC folder or port of their
+    own leave them to the phone session then)."""
+    return tc.target()[0] == "android"
+
 class Game:
     def __init__(self, proc, log_path, port=gamectl.DEFAULT_PORT):
         self.proc = proc
@@ -130,7 +136,25 @@ class Game:
 
     @classmethod
     def start(cls, save=None, name="rig", seconds=3600, env=None, data_dir=None, port=None):
-        """port: a control port of its own, so several games can run side by side (each with its own card)."""
+        """port: a control port of its own, so several games can run side by side (each with its own card).
+        VCS_TARGET=android[:serial] runs it on a phone instead (docs/ANDROID.md "Rig on a phone"; tools/android.py
+        start_session): the card copy pushed into the app's own folder, the control channel forwarded to a PC port."""
+        kind, serial = tc.target()
+        if kind == "android":
+            import android
+            if data_dir:  # a PC folder the tool reads results from (saves.py, cruise.py, memcheck.py): not there yet
+                raise RuntimeError("data_dir on a phone is not supported yet (docs/ANDROID.md 'Rig on a phone'): the "
+                                   "game's folder is inside the app")
+            # `seconds` (run.py's time limit) has no counterpart on the phone: the tool's own quit ends the game
+            port = port or android.PC_PORT
+            card = os.path.join(save, "mc0") if save else None
+            proc, log_path = android.start_session(serial=serial, env=env, name=name, card_mc0=card,
+                                                   data_name="rig-data" if port == android.PC_PORT else "rig-data%d" % port,
+                                                   pc_port=port)
+            if not gamectl.wait(port=port, timeout=120):
+                proc.kill()
+                raise RuntimeError("the game on the phone did not answer on its control channel (log: %s)" % log_path)
+            return cls(proc, log_path, port)
         port = port or gamectl.DEFAULT_PORT
         data = data_dir or os.path.join(ROOT, "build", "rig", "data" if port == gamectl.DEFAULT_PORT else "data%d" % port)
         if save:
@@ -335,6 +359,9 @@ class Game:
         try:
             self.proc.wait(timeout=30)
         except Exception:
+            if getattr(self.proc, "remote", False):  # a game on a phone (android.PhoneProcess): stopped through adb
+                self.proc.kill()
+                return
             # the game (a child of tools/run.py) too: killing only run.py left a hung game holding the control port
             if tc.IS_WINDOWS:
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True)

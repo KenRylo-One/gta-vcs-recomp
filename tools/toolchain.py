@@ -221,6 +221,27 @@ def git_commit():
     return ""
 
 
+def target(env=None):
+    """Where the rig runs the game (VCS_TARGET; docs/ANDROID.md "Rig on a phone"): ("local", None) - this PC, the
+    default - or ("android", serial or None) for a phone over adb (tools/android.py Session)."""
+    value = (os.environ if env is None else env).get("VCS_TARGET", "").strip()
+    if value in ("", "local"):
+        return "local", None
+    kind, _, serial = value.partition(":")
+    if kind != "android":
+        raise ValueError("VCS_TARGET=%s: local, android or android:<serial>" % value)
+    return "android", serial or None
+
+
+def local_only(tool, env=None):
+    """For a tool that starts the game itself (run.py, scenes.py): VCS_TARGET=android would be ignored and the run land
+    on this PC - so it is refused, by name. The rig's tools follow VCS_TARGET (rig.Game.start)."""
+    kind, _ = target(env)
+    if kind != "local":
+        fail("%s runs the game on this PC only; VCS_TARGET=%s is for the rig's tools (docs/ANDROID.md 'Rig on a phone')"
+             % (tool, (os.environ if env is None else env).get("VCS_TARGET")), "target_unsupported")
+
+
 def test_window(env, visible=False):
     """Test runs are hidden by default (the user's choice, 2026-10-24): no window on the desktop, physical input
     ignored, driven through the control channel (tools/gamectl.py). Sound stays on (PS2X_AUDIO=1; the user mutes the

@@ -8,7 +8,7 @@ From a copy of the Fort Baxter card, hidden, as players run it (60 fps, frame-ra
 player in an AI-driven car, moved to the next of 16 spots across the map every --leg seconds - every move streams models
 in at new addresses, which is what made the RSL recordings grow without end (2.3 GB an hour on this route; PERFORMANCE.md
 31). Every 10 s a row in OUT/<name>.csv: private bytes, working set, "memory" (the private working set: Task Manager's
-Memory column; RssAnon on Linux), the recordings (count, MB held, dropped so far, from the game's [rsl-world] log lines),
+Memory column; RssAnon on Linux and on a phone - VCS_TARGET=android, read through adb), the recordings (count, MB held, dropped so far, from the game's [rsl-world] log lines),
 game frames, the player's position.
 
 The verdict: the trend of "memory" over the second half of the run, least squares, in MB a minute. Above --max-rise it
@@ -16,7 +16,8 @@ fails (exit 1) - the unbounded recordings rose by 40 here, the game without reco
 had to read from guest RAM because their recording was gone fail it too (dropping a recording must first take back its
 confirmation: src/game/vcs_rsl_world.cpp, trimRecordings).
 
---recordings-mb sets VCS_RSL_RECORDINGS_MB for the run: 64 by default, so the limit is reached within two minutes and
+--recordings-mb sets VCS_RSL_RECORDINGS_MB for the run: 64 by default (on a phone the game's own limit - what players
+get), so the limit is reached within two minutes and
 most of the run shows the plateau; -1 leaves the game's own default (256), 0 is no limit (the leak, for comparison).
 ENV=VAL arguments go to the game (VCS_RSL_WORLD=0 VCS_RSL_MODELS=0: no recordings at all). OUT defaults to
 build/memcheck/<date-time>; two checks side by side need their own --port and --name.
@@ -182,6 +183,15 @@ class LogReader:
             self.from_guest_ram += int(m.group(2))
 
 
+def second_half(times):
+    """The sample times in the second half of the run, between the first sample and the last (a phone samples from
+    minutes after the start: from 0 s, the recordings filling up fell into the "second half")."""
+    if not times:
+        return []
+    half = (times[0] + times[-1]) / 2.0
+    return [t for t in times if t >= half]
+
+
 def trend(points):
     """Least squares slope of (x, y) points; None for too few."""
     if len(points) < 4:
@@ -197,7 +207,8 @@ def main():
     ap.add_argument("out", nargs="?")
     ap.add_argument("--minutes", type=float, default=15.0)
     ap.add_argument("--leg", type=float, default=30.0, help="seconds per spot")
-    ap.add_argument("--recordings-mb", type=int, default=64, help="VCS_RSL_RECORDINGS_MB for the run (-1: the game's default)")
+    ap.add_argument("--recordings-mb", type=int, default=None,
+                    help="VCS_RSL_RECORDINGS_MB for the run (-1: the game's default; default 64, on a phone -1)")
     ap.add_argument("--max-rise", type=float, default=8.0, help="MB a minute over the second half that still passes")
     ap.add_argument("--port", type=int, default=47670)
     ap.add_argument("--name", default="run")
@@ -208,14 +219,24 @@ def main():
     out = next((w for w in words if "=" not in w), None)
     out = os.path.abspath(out or os.path.join(ROOT, "build", "memcheck", time.strftime("%Y%m%d-%H%M%S")))
     env = {"VCS_TIMING": "1", "VCS_FPS": "60", "VCS_RSL_WORLD_LOG": "1"}
+    if a.recordings_mb is None:  # a phone keeps its own limit (96 MB below 6 GB, 48 after a low-memory signal)
+        a.recordings_mb = -1 if rig.on_phone() else 64
     if a.recordings_mb >= 0:
         env["VCS_RSL_RECORDINGS_MB"] = str(a.recordings_mb)
     env.update(dict(w.split("=", 1) for w in words if "=" in w))
     os.makedirs(out, exist_ok=True)
-    g = rig.Game.start(save=rig.default_save(), name="memcheck_" + a.name, seconds=a.minutes * 60 + 600,
-                       data_dir=os.path.join(out, "data_" + a.name), port=a.port, env=env)
-    pid = game_pid(g.proc.pid)
-    if pid is None:
+    phone = rig.on_phone()  # VCS_TARGET=android: the game's memory read through adb (android.PhoneProcess.memory)
+    # the Fort Baxter card copy when there is one; a new game from an empty card otherwise (as bench.py)
+    save = rig.default_save()
+    have_save = os.path.isdir(os.path.join(save, "mc0"))
+    if not have_save:
+        print("[memcheck] no %s: starting a new game instead" % os.path.relpath(save, ROOT), flush=True)
+    g = rig.Game.start(save=save if have_save else None, name="memcheck_" + a.name, seconds=a.minutes * 60 + 600,
+                       data_dir=None if phone else os.path.join(out, "data_" + a.name), port=a.port,
+                       env=env)
+    pid = None if phone else game_pid(g.proc.pid)
+    read_memory = g.proc.memory if phone else (lambda: memory(pid) if pid else None)
+    if pid is None and not phone:
         print("[memcheck] the game's process was not found under run.py: no memory figures", flush=True)
     log = LogReader(g.log_path)
     rows, exited = [], False
@@ -225,9 +246,14 @@ def main():
                 "x", "y", "leg"])
     t0 = time.time()
     try:
-        g.wait_ingame()
+        if have_save:
+            g.wait_ingame()
+        else:
+            g.new_game(timeout=900.0 if phone else 180.0)  # a phone needs minutes to get there
         g.invincible(True)
-        g.prime()
+        if have_save:
+            g.prime()
+        t0 = time.time()  # the run's minutes count from here: the start-up is not part of the route
         leg, next_leg = -1, 0.0
         while time.time() - t0 < a.minutes * 60:
             now = time.time() - t0
@@ -251,7 +277,7 @@ def main():
                 _, (px, py, _), _ = g.player()
             except Exception:
                 frames, px, py = None, 0.0, 0.0
-            m = memory(pid) if pid else None
+            m = read_memory()
             log.read()
             r1 = lambda v: round(v, 1) if v is not None else None  # noqa: E731
             row = [round(now)] + [r1(v) for v in (m or (None, None, None))] + [log.recordings, log.held_mb, log.dropped,
@@ -269,20 +295,21 @@ def main():
     time.sleep(1.0)
     log.read()
     col = 3 if any(r[3] is not None for r in rows) else 1  # the private working set, else private bytes
-    half = rows[-1][0] / 2.0 if rows else 0.0
-    rise = trend([(r[0] / 60.0, r[col]) for r in rows if r[col] is not None and r[0] >= half])
+    late = set(second_half([r[0] for r in rows]))
+    rise = trend([(r[0] / 60.0, r[col]) for r in rows if r[col] is not None and r[0] in late])
     mem = [r[col] for r in rows if r[col] is not None]
     reasons = []
     if exited:
         reasons.append("the game exited")
     if rise is None:
-        reasons.append("too few memory samples" if pid else "the game's process was not found")
+        reasons.append("too few memory samples" if pid or phone else "the game's process was not found")
     elif rise > a.max_rise:
         reasons.append("memory rises by %.1f MB a minute over the second half (limit %.1f)" % (rise, a.max_rise))
     if log.from_guest_ram:
         reasons.append("%d skipped blocks had no recording (read from guest RAM)" % log.from_guest_ram)
     summary = {"minutes": round((time.time() - t0) / 60.0, 1), "samples": len(rows), "env": env,
-               "memory_column": "private working set" if col == 3 else "private bytes",
+               "memory_column": ("anonymous + swapped (RssAnon + VmSwap)" if phone else "private working set")
+               if col == 3 else "private bytes",
                "memory_mb_first": mem[0] if mem else None, "memory_mb_last": mem[-1] if mem else None,
                "memory_mb_max": max(mem) if mem else None,
                "rise_mb_per_min_second_half": round(rise, 2) if rise is not None else None,

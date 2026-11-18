@@ -20,6 +20,7 @@ Needs Pillow for compare / contact sheets.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,7 +55,53 @@ SCRIPT = [
 STATIC_TOLERANCE = 2.0  # mean absolute difference (0-255) a static scene may have
 
 
+# The game's control channel and, on a phone, where it runs (VCS_TARGET=android[:serial]; docs/ANDROID.md
+# "Vulkan on a phone"): there the game starts through tools/android.py's session and its screenshots come back to the PC
+# one by one.
+PORT = gamectl.DEFAULT_PORT
+PHONE = None  # {"sdk": ..., "serial": ...} for a run on a phone
+PHONE_DATA = "rig-data"
+# the original display settings whatever vcs.ini says (captures compare across runs); a caller's env wins
+SCENE_SETTINGS = (("VCS_PERF_OVERLAY", "0"), ("VCS_ASPECT", "43"), ("VCS_HUD", "0"), ("VCS_FPS", "30"),
+                  ("PS2X_HW_SCALE", "1"), ("PS2X_HW_MSAA", "1"), ("PS2X_HW_ANISO", "0"), ("VCS_SKIP_MOVIES", "1"),
+                  ("PS2X_CAPTURE_SIZE", "960x672"))  # the last: screenshots independent of the window size
+
+
+# The PC's own settings that mean nothing on a phone: where things are on the PC, which target, the PC's port
+PHONE_ENV_SKIP = ("PS2X_PERF_LOG", "VCS_TARGET", "VCS_DATA_DIR", "VCS_BUILD_DIR", "VCS_ANDROID_BUILD_DIR", "PS2X_CONTROL_PORT",
+                  "VCS_ISO", "VCS_EXE", "VCS_LLVM_MINGW", "VCS_CMAKE", "VCS_NINJA", "VCS_GLSLANG", "VCS_SPIRV_CROSS",
+                  "VCS_TOOLCHAIN", "PS2X_FRAME_DUMP_DIR")
+
+
+def phone_env(environ, extra_env):
+    """The game's settings for a run on a phone: SCENE_SETTINGS, then the PC's VCS_* / PS2X_* variables (a switch set for
+    the capture, as a PC run takes it - e.g. PS2X_THREAD_PLACEMENT; docs/ANDROID.md "Speed and memory"), then the
+    caller's; never the PC-only ones (PHONE_ENV_SKIP, VCS_TEST_*, and any whose value is a PC path - a drive letter)."""
+    env = dict(SCENE_SETTINGS)
+    for source in (environ, extra_env or {}):
+        env.update({k: v for k, v in source.items()
+                    if k.startswith(("VCS_", "PS2X_")) and k not in PHONE_ENV_SKIP and not k.startswith("VCS_TEST_")
+                    and not re.match(r"^[A-Za-z]:[\\/]", str(v))})
+    return env
+
+
+def launch_phone(out, serial, extra_env):
+    global PORT, PHONE
+    import android
+    env = phone_env(os.environ, extra_env)
+    proc, log_path = android.start_session(serial=serial, env=env, name="scenes-" + os.path.basename(os.path.abspath(out)))
+    PORT = android.PC_PORT
+    PHONE = {"sdk": android.Sdk(), "serial": proc.serial}
+    if not gamectl.wait(port=PORT, timeout=120):
+        proc.kill()
+        tc.fail("the game on the phone did not open its control channel (see %s)" % log_path)
+    return proc, None, time.time()
+
+
 def launch(out, hidden, extra_env=None):
+    kind, serial = tc.target()
+    if kind == "android":
+        return launch_phone(out, serial, extra_env)
     if not os.path.isfile(tc.VCS_EXE):
         tc.fail("not built yet: python tools/build.py --recompile")
     iso = tc.find_iso(None)
@@ -62,10 +109,7 @@ def launch(out, hidden, extra_env=None):
     shutil.rmtree(data, ignore_errors=True)
     os.makedirs(data)
     env = dict(os.environ)
-    env.setdefault("PS2X_CAPTURE_SIZE", "960x672")  # screenshots independent of the window size
-    # the original display settings whatever vcs.ini says (captures compare across runs); a caller's env wins
-    for key, value in (("VCS_PERF_OVERLAY", "0"), ("VCS_ASPECT", "43"), ("VCS_HUD", "0"), ("VCS_FPS", "30"),
-                       ("PS2X_HW_SCALE", "1"), ("PS2X_HW_MSAA", "1"), ("PS2X_HW_ANISO", "0"), ("VCS_SKIP_MOVIES", "1")):
+    for key, value in SCENE_SETTINGS:
         env.setdefault(key, value)
     env["PS2X_CONTROL"] = "1"
     env["VCS_DATA_DIR"] = data
@@ -81,15 +125,17 @@ def launch(out, hidden, extra_env=None):
 
 def stop(proc, log):
     try:
-        gamectl.send("quit", timeout=5)
+        gamectl.send("quit", port=PORT, timeout=5)
     except OSError:
         pass
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
-        proc.wait()
-    log.close()
+        if not PHONE:
+            proc.wait()
+    if log:
+        log.close()
 
 
 def wait_until(t0, seconds, proc):
@@ -101,11 +147,19 @@ def wait_until(t0, seconds, proc):
 
 def press(arg):
     key, _, ms = arg.partition(":")
-    gamectl.send(f"press {key} {ms or 150}")
+    gamectl.send(f"press {key} {ms or 150}", port=PORT)
 
 
 def shot(path):
-    reply = gamectl.send("screenshot " + os.path.abspath(path))
+    if PHONE:  # shot inside the app, then to the PC (android.pull_app_file)
+        import android
+        relative = "shots/" + os.path.basename(path)
+        android.run_as(PHONE["sdk"], PHONE["serial"], "mkdir -p files/%s/shots" % PHONE_DATA, check=False)
+        reply = gamectl.send("screenshot " + android.app_path(PHONE_DATA, relative), port=PORT)
+        if reply.startswith("ok") and not android.pull_app_file(PHONE["sdk"], PHONE["serial"], PHONE_DATA, relative, path):
+            reply = "error the screenshot did not come off the phone"
+    else:
+        reply = gamectl.send("screenshot " + os.path.abspath(path), port=PORT)
     if not reply.startswith("ok"):
         print(f"  screenshot failed: {reply}")
     return reply
@@ -122,7 +176,7 @@ def run_script(out, steps, hidden):
                 press(arg)
             elif action == "perf":
                 with open(os.path.join(out, f"perf_{arg}.txt"), "w") as f:
-                    f.write(gamectl.send("perf") + "\n")
+                    f.write(gamectl.send("perf", port=PORT) + "\n")
             elif action == "shot":
                 shot(os.path.join(out, arg + ".png"))
                 taken.append({"scene": arg, "t": round(time.time() - t0, 1), "static": static})

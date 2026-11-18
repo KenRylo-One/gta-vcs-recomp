@@ -8,8 +8,10 @@
 Kept always (PROTECTED): the game at the top of build/ (vcs.exe, its DLLs, vcs.pdb, vcs.ini), the builds (release,
 tools, analyzer, iop_tests), the downloaded CMake / Ninja (build-tools), the ELF / VU1 extracts, analysis dumps,
 the rig's card copies (build/rig/saves), the regression baseline, the reference scenes capture
-(build/scenes/reference), the PGO profile and the cached compiler environment. Outside build/ nothing is touched:
-not the disc images, mc0 / mc1, generated/ or ghidra/. New test folders under build/ need no entry here - they are
+(build/scenes/reference), the PGO profile and the cached compiler environment, and the Android build folder
+(build/android, or where `android.py build-dir set` put it inside build/). Outside build/ nothing is touched:
+not the disc images, mc0 / mc1, generated/ or ghidra/, nor the Android debug keystore (~/.android/debug.keystore: a new
+key would make Android uninstall the game, and its saves, at the next install). New test folders under build/ need no entry here - they are
 test output unless protected.
 """
 import argparse
@@ -23,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import toolchain as tc  # noqa: E402
 
 PROTECTED = [
-    "release", "tools", "build-tools", "analyzer", "iop_tests", "elf", "vu1", "analysis",
+    "release", "tools", "build-tools", "analyzer", "iop_tests", "elf", "vu1", "analysis", "android",
     "rig/saves", "regress/baseline", "scenes/reference", "pgo/vcs.profdata", "msvc_env.json",
 ]
 
@@ -70,6 +72,23 @@ def is_game_file(name):
     return lower in ("vcs", "vcs.exe", "vcs.pdb", "vcs.ini") or lower.endswith(".dll")
 
 
+def protected_paths(build, android_dir=None):
+    """PROTECTED under `build`, and the Android build folder (android.py build_dir: build/android, or where it was set)
+    when it is inside build/ - a build, kept like the others."""
+    protected = {norm(os.path.join(build, p)) for p in PROTECTED}
+    if android_dir and norm(android_dir).startswith(norm(build) + os.sep):
+        protected.add(norm(android_dir))
+    return protected
+
+
+def android_build_dir():
+    try:
+        import android  # noqa: PLC0415 - only for its folder
+        return android.build_dir()
+    except Exception:  # noqa: BLE001 - no Android build: nothing more to keep
+        return None
+
+
 def candidates(build, protected, keep_after):
     """(path, bytes) to delete: build/'s entries, descending into folders that hold something protected."""
     out = []
@@ -103,7 +122,7 @@ def main():
     if not os.path.isdir(build):
         print("nothing to clean: no build/")
         return
-    protected = {norm(os.path.join(build, p)) for p in PROTECTED}
+    protected = protected_paths(build, android_build_dir())
     keep_after = time.time() - a.keep_days * 86400.0 if a.keep_days > 0 else 0.0
     found = candidates(build, protected, keep_after)
 

@@ -38,6 +38,11 @@ static void closeSocket(SocketHandle s) { closesocket(s); }
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <cstddef>
+#include <cstring>
+#include <sys/un.h>
+#endif
 using SocketHandle = int;
 static constexpr SocketHandle kNoSocket = -1;
 static void closeSocket(SocketHandle s) { close(s); }
@@ -299,6 +304,44 @@ namespace ps2control
     {
         if (!envOn("PS2X_CONTROL") && !hiddenMode())
             return;
+#if defined(__ANDROID__)
+        // [gta-recomp] Android (docs/ANDROID.md "Rig on a phone"): an abstract Unix socket, @vcs-control
+        // (PS2X_CONTROL_SOCKET), not a TCP port - loopback TCP is open to every app with the network permission, and
+        // the app needs none this way. The PC reaches it with adb forward tcp:47616 localabstract:vcs-control
+        // (tools/android.py).
+        {
+            const char *nameEnv = std::getenv("PS2X_CONTROL_SOCKET");
+            const std::string name = nameEnv && *nameEnv ? nameEnv : "vcs-control";
+            g_listen = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (g_listen == kNoSocket)
+                return;
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            if (name.size() > sizeof(addr.sun_path) - 1)
+            {
+                std::fprintf(stderr, "[control] PS2X_CONTROL_SOCKET is longer than %zu bytes: no control channel\n",
+                             sizeof(addr.sun_path) - 1);
+                closeSocket(g_listen);
+                g_listen = kNoSocket;
+                return;
+            }
+            const size_t n = name.size();
+            std::memcpy(addr.sun_path + 1, name.data(), n); // abstract: a zero byte first, no terminator counted
+            const socklen_t length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+            if (bind(g_listen, reinterpret_cast<sockaddr *>(&addr), length) != 0 || listen(g_listen, 4) != 0)
+            {
+                std::fprintf(stderr, "[control] cannot listen on @%s (another game running?)\n", name.c_str());
+                closeSocket(g_listen);
+                g_listen = kNoSocket;
+                return;
+            }
+            g_running.store(true);
+            g_server = std::thread(serverLoop);
+            std::fprintf(stderr, "[control] listening on @%s%s\n", name.c_str(),
+                         hiddenMode() ? " (window hidden, physical input off)" : "");
+            return;
+        }
+#endif
         const char *portEnv = std::getenv("PS2X_CONTROL_PORT");
         const int port = portEnv && *portEnv ? std::atoi(portEnv) : 47615;
 #if defined(_WIN32)
@@ -365,7 +408,12 @@ namespace ps2control
     {
         if (!g_running.exchange(false))
             return;
-        closeSocket(g_listen); // unblocks accept()
+#if !defined(_WIN32)
+        // [gta-recomp] on Linux / Android close() alone does not wake a thread blocked in accept(): shutdown() does, so
+        // the socket's name (Android's @vcs-control) is free at once
+        shutdown(g_listen, SHUT_RDWR);
+#endif
+        closeSocket(g_listen); // unblocks accept() (Windows)
         g_listen = kNoSocket;
         for (Release &r : g_releases)
             r.command->reply.set_value("ok");
